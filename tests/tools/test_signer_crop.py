@@ -137,3 +137,27 @@ def test_compare_tool_one_clip(tmp_path):
     assert rec["max_persons"] == 2 and rec["agree"] and rec["iou"] > 0.99 and rec["box_flow"][0] > 160
     cm._W.update(yolo=FakeYOLO([LEFT]))
     assert "agree" not in cm._one(("clip", video))          # one person: no motion step
+
+
+def test_box_crop_uses_given_box_widened_like_shubert(tmp_path):
+    video = str(tmp_path / "in.mp4")
+    make_video(video)                                    # 320 x 160
+    out = str(tmp_path / "out.mp4")
+    info = sc.box_crop(video, out, [0.25, 0.1, 0.5, 0.9])
+    assert "error" not in info and info["box_source"] == "given" and not info["motion_ran"]
+    # pixels [80, 16, 160, 144], then SHuBERT's widening: +-30% width, +-1% height
+    assert np.allclose(info["box"], [80 - 0.3 * 81, 16 - 0.01 * 129, 160 + 0.3 * 81, 144 + 0.01 * 129])
+    frames = read_all(out)
+    h, w = int(145.29) - int(14.71), int(184.3) - int(55.7)
+    # the MP4V writer (same as SHuBERT's crop_clip) rounds odd sizes down to even
+    assert frames.shape[1:3] == (h - h % 2, w - w % 2)
+
+
+def test_box_crop_clamps_box_outside_frame(tmp_path):
+    video = str(tmp_path / "in.mp4")
+    make_video(video)
+    out = str(tmp_path / "out.mp4")
+    info = sc.box_crop(video, out, [-0.05, -0.04, 0.4, 1.09])     # like OpenASL boxes past the edge
+    assert "error" not in info
+    frames = read_all(out)
+    assert frames.shape[1] <= 160 and frames.shape[2] <= 320

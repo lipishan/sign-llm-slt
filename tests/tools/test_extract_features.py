@@ -261,3 +261,24 @@ def test_body_posture_matches_shubert(tmp_path):
     ours = ef.body_posture(lms, bf.normalize_pose_keypoints)
     assert theirs.shape == ours.shape == (4, 14)
     assert np.allclose(theirs, ours, atol=1e-6)
+
+
+def test_given_signer_box_is_used_when_listed(monkeypatch):
+    import signer_crop
+    cropper = ef.ClipCropper.__new__(ef.ClipCropper)
+    cropper.args = argparse.Namespace(max_frames_per_clip=0, no_signer_crop=False, signer_motion="diff", yolo_batch=1)
+    cropper.boxes = {"listed": [0.1, 0.1, 0.9, 0.9]}
+    cropper.tmp, cropper.yolo, cropper.bbox = "/tmp", None, None
+    monkeypatch.setattr(ef, "video_frame_count", lambda p: 10)
+
+    def given(*a):
+        raise RuntimeError("given box used")
+
+    def yolo(*a):
+        raise RuntimeError("yolo used")
+    monkeypatch.setattr(signer_crop, "box_crop", given)
+    monkeypatch.setattr(signer_crop, "signer_crop", yolo)
+    with pytest.raises(RuntimeError, match="given box used"):
+        cropper("listed", "x.mp4")
+    with pytest.raises(RuntimeError, match="yolo used"):
+        cropper("not_listed", "x.mp4")

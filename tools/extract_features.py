@@ -229,6 +229,10 @@ class ClipCropper:
         from check_crops import _load
         self.body = _load("shubert_body_features", os.path.join(args.shubert_repo, "features", "body_features.py"))
         self.tmp = tempfile.mkdtemp(prefix="signer_crop_", dir=args.tmp_dir)
+        self.boxes = {}
+        if getattr(args, "signer_boxes", None):
+            with open(args.signer_boxes) as f:
+                self.boxes = json.load(f)
         if not args.no_signer_crop:
             from ultralytics import YOLO
             model, device = YOLO(args.yolo_model), args.yolo_device
@@ -245,10 +249,15 @@ class ClipCropper:
         src, signer_ok = path, False
         if not self.args.no_signer_crop:
             cropped = os.path.join(self.tmp, clip_id + ".mp4")
-            sc = signer_crop(path, cropped, self.yolo, self.bbox, self.args.signer_motion, self.args.yolo_batch)
+            if clip_id in self.boxes:              # given signer box (e.g. OpenASL) instead of YOLO + motion
+                from signer_crop import box_crop
+                sc = box_crop(path, cropped, self.boxes[clip_id])
+            else:
+                sc = signer_crop(path, cropped, self.yolo, self.bbox, self.args.signer_motion, self.args.yolo_batch)
             for k in ("read", "yolo", "motion", "choose", "write"):
                 timing["signer_" + k] = sc["t_" + k]
             info = {k: sc[k] for k in ("width", "height", "max_persons", "motion_ran", "box")}
+            info["box_source"] = sc.get("box_source", "yolo")
             if "error" in sc:
                 info["signer_error"] = sc["error"]
             if os.path.exists(cropped):
@@ -406,6 +415,8 @@ def parse_args(argv=None):
     p.add_argument("--signer-motion", choices=["flow", "diff"], default="flow",
                    help="choosing the signer among several people: SHuBERT's optical flow, or frame differencing")
     p.add_argument("--yolo-batch", type=int, default=1, help="frames per YOLO call (1 = as SHuBERT)")
+    p.add_argument("--signer-boxes", help="JSON {clip id: [x0, y0, x1, y1] normalized}, e.g. OpenASL bbox-v1.0.json; "
+                                          "used instead of YOLO + motion for listed clips, others fall back")
     p.add_argument("--threads-per-worker", type=int, default=1,
                    help="CPU threads per worker for torch / OpenCV / OpenMP (0 = library defaults)")
     p.add_argument("--dino-face", required=True, help="SHuBERT release: face DINOv2 checkpoint")
@@ -459,7 +470,7 @@ def main(argv=None):
     dino = {"face": load_dino(args.dino_face, device), "hand": load_dino(args.dino_hand, device)}
 
     stats = {"clips": 0, "frames": 0, "kept_frames": 0, "errors": 0, "dino": 0.0,
-             "motion_ran": 0, "signer_crop_failed": 0, "found": np.zeros(len(STREAMS)), "cpu": {}}
+             "motion_ran": 0, "signer_crop_failed": 0, "given_box": 0, "found": np.zeros(len(STREAMS)), "cpu": {}}
     errors = open(os.path.join(args.out, f"errors_shard{args.shard}.txt"), "a")
     per_clip = open(os.path.join(args.out, f"clip_stats_shard{args.shard}.jsonl"), "a")
     t_start = time.time()
@@ -482,6 +493,7 @@ def main(argv=None):
             stats["cpu"][k] = stats["cpu"].get(k, 0.0) + v
         info = item.get("info", {})
         stats["motion_ran"] += bool(info.get("motion_ran"))
+        stats["given_box"] += info.get("box_source") == "given"
         stats["signer_crop_failed"] += (not args.no_signer_crop) and not item["signer_crop_ok"]
         per_clip.write(json.dumps({"id": item["id"], "frames": item["num_frames_total"],
                                    "signer_crop_ok": item["signer_crop_ok"], **info,
@@ -511,6 +523,7 @@ def main(argv=None):
         "seconds_per_clip_by_part": {k: v / n for k, v in sorted(stats["cpu"].items())},
         "share_of_clips_with_motion_step": stats["motion_ran"] / n,
         "signer_crop_failed": stats["signer_crop_failed"],
+        "clips_with_given_signer_box": stats["given_box"],
         "gpu_seconds_per_clip_dino": stats["dino"] / n,
         "detected_share": {s: float(stats["found"][i] / max(1, stats["kept_frames"])) for i, s in enumerate(STREAMS)},
         "available_clips": total_available,

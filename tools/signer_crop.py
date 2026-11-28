@@ -185,3 +185,31 @@ def box_iou(a, b):
     inter = ix * iy
     union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
     return inter / union if union > 0 else 0.0
+
+
+def box_crop(video_path, out_path, box_norm):
+    """Signer crop from a given box instead of YOLO + motion (e.g. OpenASL's bbox-v1.0.json:
+    [x0, y0, x1, y1] normalized by frame width and height). The box is widened like
+    SHuBERT's YOLO boxes (expand_boxes), clamped to the frame, and written as crop_clip does.
+    Returns info in the same form as signer_crop()."""
+    info = {"t_read": 0.0, "t_yolo": 0.0, "t_motion": 0.0, "t_choose": 0.0, "t_write": 0.0,
+            "frames": 0, "width": 0, "height": 0, "max_persons": None, "motion_ran": False,
+            "box": None, "box_source": "given"}
+    try:
+        t0 = time.time()
+        frames, fps, width, height = read_frames(video_path)
+        info.update(t_read=time.time() - t0, frames=len(frames), width=width, height=height)
+        if not frames:
+            return info
+        x0, y0, x1, y1 = box_norm
+        px = [x0 * width, y0 * height, x1 * width, y1 * height]
+        bbox = expand_boxes([[px]])[0][0]
+        info["box"] = [float(v) for v in bbox]
+        t0 = time.time()
+        write_clip(crop_to_box(frames, bbox, width, height), fps, out_path)
+        info["t_write"] = time.time() - t0
+    except Exception as e:
+        info["error"] = f"{type(e).__name__}: {e}"
+        if os.path.exists(out_path):
+            os.remove(out_path)
+    return info
