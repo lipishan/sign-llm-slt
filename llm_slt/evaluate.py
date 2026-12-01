@@ -20,7 +20,7 @@ from typing import List, Optional
 import torch
 from torch.utils.data import DataLoader, Subset
 
-from .data import BucketBatchSampler, SignPoseDataset, collate
+from .data import BucketBatchSampler, collate
 
 
 def score(hyps: List[str], refs: List[str]) -> dict:
@@ -80,6 +80,7 @@ def main(argv=None):
     p.add_argument("--manifest", required=True)
     p.add_argument("--feat-root", required=True)
     p.add_argument("--face-root", default=None, help="default: the --face-root used in training")
+    p.add_argument("--smplx-root", default=None, help="default: the --smplx-root used in training")
     p.add_argument("--beam", type=int, default=5)
     p.add_argument("--batch-size", type=int, default=8)
     p.add_argument("--max-new-tokens", type=int, default=64)
@@ -95,9 +96,10 @@ def main(argv=None):
     model = SignLLM(cfg)
     model.load_trainable_state_dict(torch.load(os.path.join(args.ckpt_dir, args.checkpoint), map_location="cpu"))
     model.to(device).eval()
-    ds = SignPoseDataset(args.manifest, args.feat_root, split_face=cfg.split_face, face_norm=targs["face_norm"],
-                         frame_stride=targs["frame_stride"], max_frames=cfg.max_frames,
-                         face_root=args.face_root or targs.get("face_root"))
+    from .train import make_dataset
+    ds = make_dataset({**targs, "feat_root": args.feat_root, "max_frames": cfg.max_frames,
+                       "face_root": args.face_root or targs.get("face_root"),
+                       "smplx_root": args.smplx_root or targs.get("smplx_root")}, args.manifest)
     hyps, refs, ids = translate(model, ds, device, args.batch_size, args.beam, args.max_new_tokens,
                                 ablate_stream=args.ablate_stream, ablation=args.ablation)
     metrics = {**score(hyps, refs), "beam": args.beam, "ablate_stream": args.ablate_stream,

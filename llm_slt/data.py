@@ -9,13 +9,14 @@ come from <face_root>/<id>.pkl (RTMPose wholebody). Build manifests with `python
 from __future__ import annotations
 
 import json
+import os
 import random
 from typing import Dict, List, Optional
 
 import torch
 from torch.utils.data import Dataset, Sampler
 
-from .streams import face_path, load_pose, pose_path, stream_specs
+from .streams import face_path, feature_path, feature_stream_specs, load_features, load_pose, pose_path, stream_specs
 
 
 def read_manifest(path: str) -> List[dict]:
@@ -48,6 +49,47 @@ class SignPoseDataset(Dataset):
         face_file = face_path(self.face_root, item["id"]) if self.face_root else None
         streams = load_pose(pose_path(self.feat_root, item["id"]), self.split_face, self.face_norm,
                             face_file=face_file)
+        streams = {k: v[:: self.frame_stride][: self.max_frames] for k, v in streams.items()}
+        return {"id": item["id"], "text": item["text"], "streams": streams}
+
+
+def _npz_ids(folder: str) -> set:
+    return {e.name[:-4] for e in os.scandir(folder) if e.name.endswith(".npz") and not e.name.endswith(".partial.npz")}
+
+
+class SignFeatureDataset(Dataset):
+    """Frozen DINO feature streams from tools/extract_features.py (+ body).
+
+    Items whose feature file (or SMPL-X file, with body_source="smplx") is missing are
+    dropped at construction, and the count is printed.
+    """
+
+    def __init__(self, manifest: str, feat_root: str, body_source: str = "body_posture",
+                 smplx_root: Optional[str] = None, frame_stride: int = 1, max_frames: int = 512):
+        items = read_manifest(manifest)
+        have = _npz_ids(feat_root)
+        if body_source == "smplx":
+            if not smplx_root:
+                raise ValueError("body_source='smplx' needs smplx_root")
+            have &= _npz_ids(smplx_root)
+        self.items = [it for it in items if it["id"] in have]
+        if len(self.items) < len(items):
+            print(f"{manifest}: {len(items) - len(self.items)} of {len(items)} clips have no feature file; skipped")
+        self.feat_root, self.body_source, self.smplx_root = feat_root, body_source, smplx_root
+        self.frame_stride, self.max_frames = frame_stride, max_frames
+        self.stream_names = [s.name for s in feature_stream_specs(body_source)]
+
+    def __len__(self) -> int:
+        return len(self.items)
+
+    def num_frames(self, i: int) -> int:
+        n = self.items[i].get("num_frames", self.max_frames)
+        return min(-(-n // self.frame_stride), self.max_frames)
+
+    def __getitem__(self, i: int) -> dict:
+        item = self.items[i]
+        smplx = pose_path(self.smplx_root, item["id"]) if self.body_source == "smplx" else None
+        streams = load_features(feature_path(self.feat_root, item["id"]), self.body_source, smplx)
         streams = {k: v[:: self.frame_stride][: self.max_frames] for k, v in streams.items()}
         return {"id": item["id"], "text": item["text"], "streams": streams}
 
