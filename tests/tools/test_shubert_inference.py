@@ -70,3 +70,17 @@ def test_bad_file_is_logged(tmp_path):
     (feats / "bad.npz").write_bytes(b"not a zip")
     si.run(FakeSHuBERT(), str(feats), str(out), ["bad", "good"], device="cpu")
     assert (out / "good.npy").exists() and "bad" in (out / "errors.txt").read_text()
+
+
+def test_progress_is_printed(tmp_path, capsys, monkeypatch):
+    import builtins
+    feats, out = tmp_path / "f", tmp_path / "o"
+    feats.mkdir(); out.mkdir()
+    for i in range(3):
+        write_clip(str(feats), f"c{i}", seed=i)
+    real_import = builtins.__import__
+    monkeypatch.setattr(builtins, "__import__",                       # pretend tqdm is missing: plain lines
+                        lambda name, *a, **k: (_ for _ in ()).throw(ImportError()) if name == "tqdm" else real_import(name, *a, **k))
+    si.run(FakeSHuBERT(), str(feats), str(out), ["c0", "c1", "c2"], device="cpu", log_seconds=0)
+    printed = capsys.readouterr().out
+    assert printed.count("[progress]") == 3 and "3/3 clips (100.0%)" in printed and "done: 3 of 3" in printed

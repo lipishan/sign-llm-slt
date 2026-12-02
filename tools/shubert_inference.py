@@ -104,9 +104,17 @@ def prefetch(feature_dir, ids, depth=8):
         yield item
 
 
-def run(model, feature_dir, out_dir, ids, layers=None, dtype="float32", device="cuda", log_every=500):
+def run(model, feature_dir, out_dir, ids, layers=None, dtype="float32", device="cuda", log_seconds=30):
+    """Process clips with a live progress bar (tqdm when available) and, in any case, a plain
+    progress line at least every `log_seconds` (also visible in logs and with nohup)."""
     errors = open(os.path.join(out_dir, "errors.txt"), "a")
-    t0, done = time.time(), 0
+    try:
+        from tqdm import tqdm
+        bar = tqdm(total=len(ids), unit="clip", dynamic_ncols=True, smoothing=0.05)
+    except ImportError:
+        bar = None
+    t0 = last = time.time()
+    done = failed = 0
     for clip_id, inputs in prefetch(feature_dir, ids):
         try:
             if isinstance(inputs, Exception):
@@ -117,11 +125,22 @@ def run(model, feature_dir, out_dir, ids, layers=None, dtype="float32", device="
             save(out_dir, clip_id, feats.astype(dtype))
             done += 1
         except Exception as e:
+            failed += 1
             errors.write(f"{clip_id}\t{type(e).__name__}: {e}\n"); errors.flush()
-        if done and done % log_every == 0:
-            rate = done / (time.time() - t0)
-            print(f"{done}/{len(ids)} clips, {rate * 3600:.0f} clips/hour, ETA {(len(ids) - done) / rate / 3600:.1f} h", flush=True)
-    print(f"done: {done} of {len(ids)} clips in {(time.time() - t0) / 3600:.2f} h")
+        if bar is not None:
+            bar.update(1)
+            bar.set_postfix(errors=failed, refresh=False)
+        now = time.time()
+        if now - last >= log_seconds:
+            last = now
+            n = done + failed
+            rate = n / (now - t0)
+            msg = (f"[progress] {n}/{len(ids)} clips ({n / max(1, len(ids)):.1%}), {rate * 3600:.0f} clips/hour, "
+                   f"{failed} errors, ETA {(len(ids) - n) / max(rate, 1e-9) / 3600:.1f} h")
+            (bar.write if bar is not None else print)(msg)
+    if bar is not None:
+        bar.close()
+    print(f"done: {done} of {len(ids)} clips saved, {failed} errors, in {(time.time() - t0) / 3600:.2f} h", flush=True)
 
 
 def main(argv=None):
@@ -141,8 +160,9 @@ def main(argv=None):
     n = None if args.num_clips == "all" else int(args.num_clips)
     layers = None if args.layers == "all" else [int(x) for x in args.layers.split(",")]
     ids = select(args.features, args.out, n, args.seed, args.shard, args.num_shards, args.overwrite)
-    print(f"{len(ids)} clips to process")
+    print(f"[start] {len(ids)} clips to process -> {args.out}", flush=True)
     model = load_model(args.checkpoint)
+    print("[start] model loaded, processing ...", flush=True)
     run(model, args.features, args.out, ids, layers, args.dtype)
 
 
