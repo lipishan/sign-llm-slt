@@ -10,7 +10,8 @@ Sources of the original text:
   --srt-dir   YouTube-ASL: one .srt per video (file name starts with the 11-character
               video id). The original for a clip is the text of the cues overlapping the
               clip's time range (from the clip id <video>-HH:MM:SS.mmm-HH:MM:SS.mmm).
-  --tsv       OpenASL: openasl-v1.0.tsv (columns vid = clip id, raw-text).
+  --tsv       OpenASL: openasl-v1.0.tsv (vid = clip id). Both raw-text and tokenized-text
+              are tried, since OpenASL captions may come from either.
 
 Writes restored copies of the manifests to --out-dir and changes.csv (id, before, after,
 status) with every caption that had a "0".
@@ -127,15 +128,16 @@ class SrtSource:
 
 
 class TsvSource:
-    """Original text for a clip from OpenASL's openasl-v1.0.tsv (vid -> raw-text)."""
+    """Original text for a clip from OpenASL's openasl-v1.0.tsv: raw-text, then tokenized-text."""
 
     def __init__(self, tsv):
         with open(tsv, encoding="utf-8") as f:
-            self.text = {r["vid"]: r["raw-text"] for r in csv.DictReader(f, delimiter="\t")}
+            self.text = {r["vid"]: [t for t in (r.get("raw-text"), r.get("tokenized-text")) if t]
+                         for r in csv.DictReader(f, delimiter="\t")}
         print(f"read {len(self.text)} clips from {tsv}", flush=True)
 
     def originals(self, clip_id):
-        return [self.text[clip_id]] if clip_id in self.text else []
+        return self.text.get(clip_id, [])
 
 
 def restore_manifest(path, out_path, source, writer, log_seconds=30):

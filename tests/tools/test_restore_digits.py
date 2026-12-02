@@ -61,3 +61,15 @@ def test_openasl_tsv(tmp_path):
                                                      "text": "he was 00 years old.", "num_frames": 9}) + "\n")
     rd.main(["--tsv", str(tsv), "--manifest", str(tmp_path / "test.jsonl"), "--out-dir", str(tmp_path / "out")])
     assert json.loads(open(tmp_path / "out" / "test.jsonl").readline())["text"] == "he was 25 years old."
+
+
+def test_openasl_tokenized_text(tmp_path):
+    tsv = tmp_path / "openasl-v1.0.tsv"
+    tsv.write_text("vid\tyid\tstart\tend\traw-text\ttokenized-text\tgloss\tsplit\n"
+                   "a-b\tx\t0\t1\tOn May 3, 1989, I sat down in the superintendent's office.\t"
+                   "on may 3, 1989 i sat down in the superintendent 's office\t\ttrain\n")
+    (tmp_path / "train.jsonl").write_text(json.dumps({"id": "a-b", "num_frames": 9,
+                                                      "text": "on may 0, 0000 i sat down in the superintendent 's office"}) + "\n")
+    rd.main(["--tsv", str(tsv), "--manifest", str(tmp_path / "train.jsonl"), "--out-dir", str(tmp_path / "out")])
+    assert json.loads(open(tmp_path / "out" / "train.jsonl").readline())["text"] == \
+        "on may 3, 1989 i sat down in the superintendent 's office"
