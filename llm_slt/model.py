@@ -15,7 +15,7 @@ from torch import nn
 from .encoders import Projector, StreamEncoder
 from .masks import (build_allowed, build_layout, key_valid_mask, position_ids,
                     to_additive)
-from .streams import stream_specs
+from .streams import feature_stream_specs, stream_specs
 
 
 @dataclass
@@ -24,6 +24,8 @@ class SignLLMConfig:
     fusion: str = "block_diagonal"          # "block_diagonal" (Option A) | "full" (Option C)
     stream_attn: str = "bidirectional"      # attention among a stream's own frames
     split_face: bool = True
+    input_type: str = "pose"                # "pose" (SMPL-X + landmarks) | "features" (frozen DINO streams)
+    body_source: str = "body_posture"       # with input_type="features": "body_posture" | "smplx"
     enc_dim: int = 512
     enc_layers: int = 2
     enc_heads: int = 4
@@ -46,7 +48,9 @@ class SignLLMConfig:
     @classmethod
     def load(cls, path: str) -> "SignLLMConfig":
         with open(path) as f:
-            return cls(**json.load(f))
+            d = json.load(f)
+        known = {k for k in cls.__dataclass_fields__}
+        return cls(**{k: v for k, v in d.items() if k in known})
 
 
 def load_llm(cfg: SignLLMConfig):
@@ -73,7 +77,8 @@ class SignLLM(nn.Module):
                 target_modules=cfg.lora_targets, task_type="CAUSAL_LM"))
         self.llm = llm
         H = self.llm.get_input_embeddings().weight.shape[1]
-        self.specs = stream_specs(cfg.split_face)
+        self.specs = (feature_stream_specs(cfg.body_source) if cfg.input_type == "features"
+                      else stream_specs(cfg.split_face))
         self.stream_names = [s.name for s in self.specs]
         self.encoders = nn.ModuleDict({
             s.name: StreamEncoder(s.dim, cfg.enc_dim, cfg.enc_layers, cfg.enc_heads, cfg.enc_ffn,

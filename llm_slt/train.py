@@ -19,7 +19,7 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
-from .data import BucketBatchSampler, SignPoseDataset, collate
+from .data import BucketBatchSampler, SignFeatureDataset, SignPoseDataset, collate
 from .evaluate import score, translate
 from .model import SignLLM, SignLLMConfig
 
@@ -29,7 +29,12 @@ def parse_args(argv=None):
     d = p.add_argument_group("data")
     d.add_argument("--train-manifest", required=True)
     d.add_argument("--valid-manifest", required=True)
-    d.add_argument("--feat-root", required=True)
+    d.add_argument("--feat-root", required=True, help="pose .npz folder, or extract_features.py output with --input-type features")
+    d.add_argument("--input-type", choices=["pose", "features"], default="pose",
+                   help="pose: SMPL-X + landmarks; features: frozen DINO streams from tools/extract_features.py")
+    d.add_argument("--body-source", choices=["body_posture", "smplx"], default="body_posture",
+                   help="body stream with --input-type features: SHuBERT body_posture (in the feature files) or SMPL-X")
+    d.add_argument("--smplx-root", default=None, help="SMPL-X .npz folder for --body-source smplx")
     d.add_argument("--face-root", default=None,
                    help="folder of RTMPose .pkl face landmarks (YouTube-ASL); default: face_pose in the .npz")
     d.add_argument("--split-face", action=argparse.BooleanOptionalAction, default=True)
@@ -64,6 +69,8 @@ def parse_args(argv=None):
     o.add_argument("--seed", type=int, default=1)
     e = p.add_argument_group("evaluation and saving")
     e.add_argument("--save-dir", required=True)
+    e.add_argument("--init-from", default=None,
+                   help="trainable weights to start from (e.g. stage 1 checkpoint_best.pt); same model settings needed")
     e.add_argument("--eval-every", type=int, default=0, help="steps between evaluations (0 = once per epoch)")
     e.add_argument("--eval-beam", type=int, default=1)
     e.add_argument("--eval-max-samples", type=int, default=1000)
@@ -84,7 +91,8 @@ def main(argv=None):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     cfg = SignLLMConfig(llm_name=args.llm, fusion=args.fusion, stream_attn=args.stream_attn,
-                        split_face=args.split_face, enc_dim=args.enc_dim, enc_layers=args.enc_layers,
+                        split_face=args.split_face, input_type=args.input_type, body_source=args.body_source,
+                        enc_dim=args.enc_dim, enc_layers=args.enc_layers,
                         enc_heads=args.enc_heads, dropout=args.dropout, max_frames=args.max_frames,
                         prompt=args.prompt, lora_r=args.lora_r, lora_alpha=args.lora_alpha,
                         torch_dtype=args.torch_dtype)
@@ -92,14 +100,14 @@ def main(argv=None):
     with open(os.path.join(args.save_dir, "train_args.json"), "w") as f:
         json.dump(vars(args), f, indent=2)
 
-    model = SignLLM(cfg).to(device)
+    model = SignLLM(cfg)
+    if args.init_from:
+        load_init(model, args.init_from)
+    model = model.to(device)
     if args.gradient_checkpointing:
         model.llm.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
 
-    ds_kw = dict(feat_root=args.feat_root, face_root=args.face_root, split_face=args.split_face, face_norm=args.face_norm,
-                 frame_stride=args.frame_stride, max_frames=args.max_frames)
-    train_ds = SignPoseDataset(args.train_manifest, **ds_kw)
-    valid_ds = SignPoseDataset(args.valid_manifest, **ds_kw)
+    train_ds, valid_ds = (make_dataset(args, m) for m in (args.train_manifest, args.valid_manifest))
     col = partial(collate, stream_names=model.stream_names)
     sampler = BucketBatchSampler([train_ds.num_frames(i) for i in range(len(train_ds))],
                                  args.batch_size, shuffle=True, seed=args.seed)
@@ -162,6 +170,25 @@ def main(argv=None):
         if not args.eval_every:
             evaluate_and_save(f"epoch{epoch}")
     print(f"best valid BLEU: {best_bleu:.2f}")
+
+
+def make_dataset(args, manifest):
+    """Dataset for --input-type pose or features (also used by evaluate.py with train_args)."""
+    get = (lambda k, d=None: args.get(k, d)) if isinstance(args, dict) else (lambda k, d=None: getattr(args, k, d))
+    if get("input_type", "pose") == "features":
+        return SignFeatureDataset(manifest, get("feat_root"), body_source=get("body_source", "body_posture"),
+                                  smplx_root=get("smplx_root"), frame_stride=get("frame_stride", 1),
+                                  max_frames=get("max_frames", 512))
+    return SignPoseDataset(manifest, get("feat_root"), face_root=get("face_root"), split_face=get("split_face", True),
+                           face_norm=get("face_norm", "none"), frame_stride=get("frame_stride", 1),
+                           max_frames=get("max_frames", 512))
+
+
+def load_init(model, path: str) -> None:
+    """Start from another run's trainable weights (stage 1 -> stage 2)."""
+    sd = torch.load(path, map_location="cpu")
+    model.load_trainable_state_dict(sd)
+    print(f"initialized {len(sd)} trainable tensors from {path}")
 
 
 def to_device(batch: dict, device) -> dict:
