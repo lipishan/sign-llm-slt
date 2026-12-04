@@ -161,7 +161,7 @@ def test_main_end_to_end_with_fakes(tmp_path, monkeypatch):
     monkeypatch.setattr(ef, "load_dino", lambda path, device: FakeDino())
     common = ["--shubert-repo", "x", "--video-dir", str(vids), "--face-model", "f", "--hand-model", "h",
               "--no-signer-crop", "--dino-face", "df", "--dino-hand", "dh", "--num-workers", "0",
-              "--dtype", "float32", "--out", str(tmp_path / "feats")]
+              "--dtype", "float32", "--dino-in-main", "--out", str(tmp_path / "feats")]
     ef.main(common + ["--num-clips", "all"])
     done = sorted(os.listdir(tmp_path / "feats"))
     assert [d for d in done if d.endswith(".npz")] == [f"clip{i}.npz" for i in range(5)]
@@ -191,18 +191,14 @@ def test_iter_clips_in_process():
     assert [o["id"] for o in out] == ["a", "b"]
 
 
-def test_iter_clips_survives_a_killed_worker():
+def test_iter_clips_keeps_late_results(capsys):
     import _fake_pool_workers as fw
-    todo = [("crash", "")] + [(f"c{i}", "") for i in range(8)]
-    t0 = __import__("time").time()
-    out = list(ef.iter_clips(todo, num_workers=2, init_args={"delay": {}}, init=fw.init, run=fw.run,
-                             max_clip_seconds=3, poll_seconds=0.5))
-    ids = sorted(o["id"] for o in out)
-    assert ids == sorted(c[0] for c in todo)                     # nothing missing, nothing duplicated
-    crash = [o for o in out if o["id"] == "crash"][0]
-    assert "no result" in crash["error"]
-    assert all("error" not in o for o in out if o["id"] != "crash")
-    assert __import__("time").time() - t0 < 60                   # finished instead of hanging
+    todo = [("slow", "")] + [(f"c{i}", "") for i in range(6)]
+    out = list(ef.iter_clips(todo, num_workers=2, init_args={"delay": {"slow": 3.0}}, init=fw.init, run=fw.run,
+                             report_slow_seconds=1, poll_seconds=0.3, report_every_seconds=0.3))
+    assert sorted(o["id"] for o in out) == sorted(c[0] for c in todo)
+    assert all("error" not in o for o in out)                    # the slow clip's result is kept, not dropped
+    assert "[slow]" in capsys.readouterr().out                   # but it was reported while waiting
 
 
 def test_save_is_atomic(tmp_path):
@@ -282,3 +278,167 @@ def test_given_signer_box_is_used_when_listed(monkeypatch):
         cropper("listed", "x.mp4")
     with pytest.raises(RuntimeError, match="yolo used"):
         cropper("not_listed", "x.mp4")
+
+
+# ------------------------------------------------------------------ reading clips in parts (same results)
+def _random_landmarks(rng, n):
+    choices = [None, lm(), lm(face=False), lm(left=False), lm(right=False), lm(left=False, right=False),
+               lm(pose=False), lm(face=False, left=False, right=False)]
+    return [choices[i] for i in rng.integers(0, len(choices), n)]
+
+
+def _value_mods():
+    """Fake crop functions whose output depends on the frame and on the landmarks."""
+    face, hands, _ = fake_mods()
+    face.cues_on_grey_background = lambda img, lms: img + np.uint8(1)
+    part = lambda mod, img, lms, keep: img + np.uint8(2 if keep == "eyes" else 3)  # noqa: E731
+    hands.crop_frame = lambda img, box: img + np.uint8(4)
+    return face, hands, part
+
+
+def _norm(pts):
+    return [p[:2] for p in pts]
+
+
+@pytest.mark.parametrize("seed", range(20))
+@pytest.mark.parametrize("stride", [1, 2, 3])
+def test_crop_stream_matches_crops_for_clip(seed, stride):
+    rng = np.random.default_rng(seed)
+    n = int(rng.integers(1, 40))
+    face, hands, part = _value_mods()
+    frames = np.stack([np.full((224, 224, 3), (7 * t) % 200, np.uint8) for t in range(n)])
+    landmarks = _random_landmarks(rng, n)
+    for t in range(n):                                  # give some frames a pose of their own for body_posture
+        if landmarks[t] is not None and landmarks[t]["pose_landmarks"] is not None:
+            landmarks[t] = dict(landmarks[t], pose_landmarks=[_pose(seed * 100 + t)])
+    crops, found, brow, boxes, keep = ef.crops_for_clip(frames, landmarks, face, hands, part, stride=stride)
+    body = ef.body_posture(landmarks, _norm)[keep]
+
+    got = {s: [] for s in ef.STREAMS}
+    st = ef.CropStream(n, face, hands, part, _norm, stride, sink=lambda j, c: [got[s].append(c[s]) for s in ef.STREAMS])
+    for t in range(n):
+        st.push(t, frames[t], landmarks[t])
+    assert st.keep == keep.tolist()
+    for s in ef.STREAMS:
+        assert np.array_equal(np.stack(got[s]), crops[s])
+    assert np.array_equal(st.found, found)
+    assert np.array_equal(st.brow_eye, brow, equal_nan=True)
+    for k in boxes:
+        assert np.array_equal(st.boxes[k], boxes[k], equal_nan=True)
+    assert np.array_equal(st.body, body)
+
+
+class _FakeDino:
+    def __init__(self):
+        import torch
+        torch.manual_seed(0)
+        self.lin = torch.nn.Linear(3, 384)
+
+    def __call__(self, x):
+        return self.lin(x.mean(dim=(2, 3)))
+
+
+def test_dino_sink_matches_dino_embed():
+    import torch
+    rng = np.random.default_rng(0)
+    T = 11
+    crops = {s: rng.integers(0, 255, (T, 224, 224, 3), dtype=np.uint8) for s in ef.STREAMS}
+    model = _FakeDino()
+    whole = {s: ef.dino_embed(model, crops[s], torch.device("cpu"), torch.float16, 4) for s in ef.STREAMS}
+    sink = ef.DinoSink({"face": model, "hand": model}, torch.device("cpu"), torch.float16, 4)
+    for j in range(T):
+        sink(j, {s: crops[s][j] for s in ef.STREAMS})
+    got = sink.finish()
+    for s in ef.STREAMS:
+        assert got[s].dtype == np.float16 and np.array_equal(got[s], whole[s])
+
+
+def test_clip_cropper_streaming_matches_whole_clip(monkeypatch):
+    """ClipCropper read in parts with DINO on the fly == whole clip in memory, then DINO."""
+    import torch
+    n = 23
+    frames = np.stack([np.full((224, 224, 3), (5 * t) % 250, np.uint8) for t in range(n)])
+    rng = np.random.default_rng(1)
+    landmarks = _random_landmarks(rng, n)
+
+    class FakeVR:
+        def __init__(self, path):
+            pass
+
+        def __len__(self):
+            return n
+
+        def get_avg_fps(self):
+            return 30.0
+
+        def get_batch(self, idx):
+            return types.SimpleNamespace(asnumpy=lambda: frames[idx])
+
+    monkeypatch.setitem(sys.modules, "decord", types.SimpleNamespace(VideoReader=FakeVR))
+    face, hands, part = _value_mods()
+
+    def make():
+        c = ef.ClipCropper.__new__(ef.ClipCropper)
+        c.args = argparse.Namespace(max_frames_per_clip=0, no_signer_crop=True, frame_stride=1)
+        c.face, c.hands, c.face_part_crop = face, hands, part
+        lookup = {int(f[0, 0, 0]): landmarks[t] for t, f in enumerate(frames)}
+        c.kpe = types.SimpleNamespace(detect_holistic=lambda fr: (None, lookup[int(fr[0, 0, 0])]))
+        c.body = types.SimpleNamespace(normalize_pose_keypoints=_norm)
+        return c
+
+    model = _FakeDino()
+    old = make()("clip", "x.mp4")
+    old_feats = {s: ef.dino_embed(model, old["crops"][s], torch.device("cpu"), torch.float16, 4) for s in ef.STREAMS}
+    sink = ef.DinoSink({"face": model, "hand": model}, torch.device("cpu"), torch.float16, 4)
+    new = make()("clip", "x.mp4", features=sink, chunk=5)
+    for s in ef.STREAMS:
+        assert np.array_equal(new["feats"][s], old_feats[s])
+    for k in ("found", "body", "frame_index"):
+        assert np.array_equal(new[k], old[k])
+    assert np.array_equal(new["brow_eye"], old["brow_eye"], equal_nan=True)
+    for k in old["boxes"]:
+        assert np.array_equal(new["boxes"][k], old["boxes"][k], equal_nan=True)
+    assert new["fps"] == old["fps"] and new["num_frames_total"] == old["num_frames_total"] == n
+
+
+def test_main_end_to_end_dino_in_workers(tmp_path, monkeypatch):
+    """Default mode: DINO runs where the crops are made; saved features equal the old mode's."""
+    import torch
+    vids = tmp_path / "videos"
+    vids.mkdir()
+    for i in range(3):
+        (vids / f"clip{i}.mp4").write_bytes(b"")
+    face, hands, part = _value_mods()
+    frames = np.stack([np.full((224, 224, 3), (9 * t) % 250, np.uint8) for t in range(9)])
+    landmarks = _random_landmarks(np.random.default_rng(3), 9)
+
+    class FakeCropper:
+        def __init__(self, args):
+            pass
+
+        def __call__(self, clip_id, path, features=None):
+            if features is None:
+                crops, found, brow, boxes, keep = ef.crops_for_clip(frames, landmarks, face, hands, part)
+                out = {"crops": crops}
+            else:
+                st = ef.CropStream(len(frames), face, hands, part, _norm, 1, sink=features)
+                for t in range(len(frames)):
+                    st.push(t, frames[t], landmarks[t])
+                found, brow, boxes, keep = st.found, st.brow_eye, st.boxes, np.array(st.keep)
+                out = {"feats": features.finish()}
+            return {"id": clip_id, **out, "found": found, "brow_eye": brow, "boxes": boxes,
+                    "body": np.zeros((len(keep), 14), np.float32), "frame_index": keep, "fps": 30.0,
+                    "num_frames_total": len(frames), "signer_crop_ok": True, "timing": {}}
+
+    model = _FakeDino()
+    monkeypatch.setattr(ef, "ClipCropper", FakeCropper)
+    monkeypatch.setattr(ef, "load_dino", lambda path, device: model)
+    common = ["--shubert-repo", "x", "--video-dir", str(vids), "--face-model", "f", "--hand-model", "h",
+              "--no-signer-crop", "--dino-face", "df", "--dino-hand", "dh", "--num-workers", "0",
+              "--dino-batch-size", "4", "--num-clips", "all"]
+    ef.main(common + ["--out", str(tmp_path / "new")])
+    ef.main(common + ["--dino-in-main", "--out", str(tmp_path / "old")])
+    for i in range(3):
+        a, b = np.load(tmp_path / "new" / f"clip{i}.npz"), np.load(tmp_path / "old" / f"clip{i}.npz")
+        for s in ef.STREAMS:
+            assert a[s].shape == (9, 384) and np.array_equal(a[s], b[s])

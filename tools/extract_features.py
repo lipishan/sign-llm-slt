@@ -10,7 +10,10 @@ Per clip (SHuBERT QUICKSTART order, their code imported unchanged where possible
                         face model for face / upper_face / mouth, hand model for both hands
 
 Differences from their scripts, all for speed or time alignment:
-  * crops stay in memory (theirs are written to mp4 and decoded again);
+  * crops are not written to mp4 and decoded again, as theirs are; by default the cropped
+    clip is read in parts and DINO runs in the worker on the crops as they are made, so a
+    clip's crops are never all in memory (--dino-in-main: older mode, same features);
+    the signer crop-out holds the whole clip in memory, as theirs does;
   * frames before the first detection get a black crop (theirs drops those frames,
     which would misalign the streams with the SMPL-X body stream);
   * DINO runs in half precision (--dtype float32 for exact numerics), batched across frames;
@@ -182,6 +185,129 @@ def crops_for_clip(frames, landmarks, face_mod, hand_mod, face_part_crop, stride
     return crops, found, brow_eye, boxes, np.array(keep)
 
 
+class CropStream:
+    """crops_for_clip() + body_posture(), one frame at a time, with the same results
+    (tests/tools/test_extract_features.py checks this). The crops of each kept frame are
+    handed to `sink(j, crops)` as soon as they are made, so a clip's crops are never all
+    in memory. Same control flow as crops_for_clip(): a crop is cut from the frame where
+    its landmarks were found and reused until the next detection."""
+
+    def __init__(self, n, face_mod, hand_mod, face_part_crop, normalize, stride=1, sink=None):
+        self.face_mod, self.hand_mod, self.part, self.normalize = face_mod, hand_mod, face_part_crop, normalize
+        self.keep = list(range(0, n, stride))
+        self.kept_pos = {t: j for j, t in enumerate(self.keep)}
+        T = len(self.keep)
+        self.found = np.zeros((T, len(STREAMS)), bool)
+        self.brow_eye = np.full((T, len(BROW_EYE_IDX), 3), np.nan, np.float32)
+        self.boxes = {k: np.full((T, 4), np.nan, np.float32) for k in ("face", "left_hand", "right_hand")}
+        self.body = np.zeros((T, 14), np.float32)
+        self.sink = sink
+        self.prev_result, self.prev_body = None, None
+        self.last = {"face": None, "left_hand": None, "right_hand": None}    # landmarks of the last good crop
+        self.cache = {"face": None, "left_hand": None, "right_hand": None}   # that crop, cut from its frame
+        self._black = np.zeros((CROP, CROP, 3), np.uint8)
+
+    def _cut(self, k, img, lms, shape):
+        f, h = self.face_mod, self.hand_mod
+        if k == "face":
+            return {"face": f.resize_frame(f.cues_on_grey_background(img, lms), (CROP, CROP)),
+                    "upper_face": f.resize_frame(self.part(f, img, lms, "eyes"), (CROP, CROP)),
+                    "mouth": f.resize_frame(self.part(f, img, lms, "mouth"), (CROP, CROP))}
+        box = h.adjust_bounding_box(h.get_bounding_box(lms, shape, scale_factor=1.5), shape)
+        return h.resize_frame(h.crop_frame(img, box), (CROP, CROP))
+
+    def _emit(self, t):
+        if t not in self.kept_pos or self.sink is None:
+            return
+        crops = {}
+        face = self.cache["face"] if self.last["face"] is not None else None
+        for s in FACE_STREAMS:
+            crops[s] = face[s] if face is not None else self._black
+        for k in ("left_hand", "right_hand"):
+            crops[k] = self.cache[k] if self.last[k] is not None else self._black
+        self.sink(self.kept_pos[t], crops)
+
+    def push(self, t, frame, lm):
+        """Frame t (H, W, 3) uint8 RGB and its MediaPipe result (or None), in order t = 0, 1, ..."""
+        shape = frame.shape
+        # body_posture(): raw result; a frame without pose reuses the previous one; -9999 before the first
+        if lm is not None and lm.get("pose_landmarks") is not None:
+            pts = self.normalize(lm["pose_landmarks"][0][0:25])
+            self.prev_body = np.array([pts[i] for i in POSE_IDX], dtype=np.float64).flatten()
+        cur_body = self.prev_body if self.prev_body is not None else np.full(14, -9999.0)
+        if t in self.kept_pos:
+            self.body[self.kept_pos[t]] = cur_body.astype(np.float32)
+
+        reused = lm is None
+        if lm is None:
+            if self.prev_result is None:     # theirs drops the frame; we leave it black
+                self._emit(t)
+                return
+            lm = self.prev_result
+        else:
+            self.prev_result = lm
+        now = {"face": None, "left_hand": None, "right_hand": None}
+        if lm.get("pose_landmarks") is not None:
+            pose = lm["pose_landmarks"][0]
+            left, right = self.hand_mod.select_hands(pose, lm.get("hand_landmarks"), shape)
+            now["left_hand"], now["right_hand"] = left, right
+            if lm.get("face_landmarks") is not None:
+                now["face"] = self.face_mod.select_face(pose, lm["face_landmarks"])
+        for k in self.last:                  # missed detection -> last good crop
+            if now[k] is not None:
+                self.last[k] = now[k]
+                self.cache[k] = self._cut(k, frame, now[k], shape)
+        if reused:                           # crops follow theirs, but nothing was detected here
+            now = {k: None for k in now}
+        if t not in self.kept_pos:
+            return
+        j = self.kept_pos[t]
+        if self.last["face"] is not None:
+            self.found[j, [STREAMS.index(s) for s in FACE_STREAMS]] = now["face"] is not None
+        for k in ("left_hand", "right_hand"):
+            if self.last[k] is not None:
+                self.found[j, STREAMS.index(k)] = now[k] is not None
+        if now["face"] is not None:
+            self.brow_eye[j] = np.array([now["face"][i] for i in BROW_EYE_IDX], np.float32)
+            self.boxes["face"][j] = _box(now["face"], [*EYE_BOX_IDX, MOUTH_BOX_IDX], shape)
+        for k in ("left_hand", "right_hand"):
+            if now[k] is not None:
+                self.boxes[k][j] = _hand_box(now[k], shape)
+        self._emit(t)
+
+
+class DinoSink:
+    """Takes the crops of each kept frame (from CropStream) and runs DINO on them in batches of
+    `batch_size` frames per stream, the same batches dino_embed() makes over a whole clip, so
+    the features are identical; only `batch_size` frames of crops per stream are in memory."""
+
+    def __init__(self, models, device, dtype, batch_size):
+        self.models, self.device, self.dtype, self.bs = models, device, dtype, batch_size
+        self.buf = {s: [] for s in STREAMS}
+        self.out = {s: [] for s in STREAMS}
+        self.seconds = 0.0
+
+    def _flush(self, s):
+        if not self.buf[s]:
+            return
+        t0 = time.time()
+        model = self.models["face"] if s in FACE_STREAMS else self.models["hand"]
+        self.out[s].append(dino_embed(model, np.stack(self.buf[s]), self.device, self.dtype, self.bs))
+        self.buf[s] = []
+        self.seconds += time.time() - t0
+
+    def __call__(self, j, crops):
+        for s in STREAMS:
+            self.buf[s].append(crops[s])
+            if len(self.buf[s]) == self.bs:
+                self._flush(s)
+
+    def finish(self):
+        for s in STREAMS:
+            self._flush(s)
+        return {s: np.concatenate(self.out[s]) if self.out[s] else np.zeros((0, 384), np.float16) for s in STREAMS}
+
+
 POSE_IDX = [0, 11, 12, 13, 14, 15, 16]          # nose, shoulders, elbows, wrists (body_features.py)
 
 
@@ -238,7 +364,11 @@ class ClipCropper:
             model, device = YOLO(args.yolo_model), args.yolo_device
             self.yolo = lambda x: model(x, device=device, verbose=False)
 
-    def __call__(self, clip_id, path):
+    def __call__(self, clip_id, path, features=None, chunk=256):
+        """features=None: as before, all crops of the clip are returned ("crops").
+        features=DinoSink(...): the cropped clip is read `chunk` frames at a time and crops go
+        to DINO as they are made; the features are returned ("feats") and memory stays small.
+        Both give the same crops and features. The signer crop-out holds the whole clip, as SHuBERT's does."""
         import decord
         from signer_crop import signer_crop
         timing, info = {}, {}
@@ -262,6 +392,8 @@ class ClipCropper:
                 info["signer_error"] = sc["error"]
             if os.path.exists(cropped):
                 src, signer_ok = cropped, True
+        if features is not None:
+            return self._stream(clip_id, path, src, signer_ok, features, chunk, timing, info)
         t0 = time.time()
         vr = decord.VideoReader(src)
         fps = float(vr.get_avg_fps())
@@ -287,12 +419,55 @@ class ClipCropper:
                 "frame_index": keep, "fps": fps, "num_frames_total": len(frames),
                 "signer_crop_ok": signer_ok, "timing": timing, "info": info}
 
+    def _stream(self, clip_id, path, src, signer_ok, features, chunk, timing, info):
+        import decord
+        vr = decord.VideoReader(src)
+        fps = float(vr.get_avg_fps())
+        n = len(vr)
+        stream = CropStream(n, self.face, self.hands, self.face_part_crop, self.body.normalize_pose_keypoints,
+                            self.args.frame_stride, sink=features)
+        t_decode = t_mp = t_rest = 0.0
+        t_start = t_print = time.time()
+        for s in range(0, n, chunk):
+            if time.time() - t_print > 60:     # long clips: progress inside the clip (stderr: stdout is muted)
+                t_print = time.time()
+                rate = s / max(t_print - t_start, 1e-9)
+                print(f"[clip {clip_id}] {s}/{n} frames, {rate:.1f} frames/s, "
+                      f"~{(n - s) / max(rate, 1e-9) / 60:.0f} min left", file=sys.stderr, flush=True)
+            t0 = time.time()
+            frames = vr.get_batch(list(range(s, min(n, s + chunk)))).asnumpy()
+            t_decode += time.time() - t0
+            for i, fr in enumerate(frames):  # in order: MediaPipe tracks frame to frame
+                t0 = time.time()
+                try:
+                    lm = self.kpe.detect_holistic(fr)[1]
+                except Exception:
+                    lm = None
+                t1 = time.time()
+                stream.push(s + i, fr, lm)
+                t_mp += t1 - t0
+                t_rest += time.time() - t1
+            del frames
+        del vr
+        if src != path:
+            os.remove(src)
+        feats = features.finish()
+        timing.update(decode=t_decode, mediapipe=t_mp, crops=t_rest - features.seconds, dino=features.seconds)
+        return {"id": clip_id, "feats": feats, "found": stream.found, "brow_eye": stream.brow_eye,
+                "boxes": stream.boxes, "body": stream.body, "frame_index": np.array(stream.keep), "fps": fps,
+                "num_frames_total": n, "signer_crop_ok": signer_ok, "timing": timing, "info": info}
+
 
 _WORKER = {}
 
 
 def _worker_init(args):
     _WORKER["cropper"] = ClipCropper(args)
+    if getattr(args, "dino_in_workers", False):              # DINO next to the crops: they never leave the worker
+        import torch
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        models = {"face": load_dino(args.dino_face, device), "hand": load_dino(args.dino_hand, device)}
+        _WORKER["dino"] = (models, device, getattr(torch, args.dtype), args.dino_batch_size)
 
 
 def _worker_run(clip):
@@ -301,18 +476,22 @@ def _worker_run(clip):
     clip_id, path = clip
     try:
         with contextlib.redirect_stdout(io.StringIO()):     # their code prints per frame
+            if "dino" in _WORKER:
+                return _WORKER["cropper"](clip_id, path, features=DinoSink(*_WORKER["dino"]))
             return _WORKER["cropper"](clip_id, path)
     except Exception as e:                                  # log and move on, like their problem files
         return {"id": clip_id, "error": f"{type(e).__name__}: {e}"}
 
 
 def iter_clips(todo, num_workers, init_args, init=_worker_init, run=_worker_run, max_waiting=None,
-               max_clip_seconds=3600, poll_seconds=30):
+               report_slow_seconds=3600, poll_seconds=30, report_every_seconds=600):
     """Yield processed clips in the order they finish (not input order, so one long clip
     never stalls the other workers). At most `max_waiting` clips (default 2 per worker)
-    are queued or in progress, which bounds memory. A clip with no result after
-    `max_clip_seconds` (e.g. its worker was killed) is reported as an error, so a dead
-    worker cannot freeze the run; the pool starts a replacement worker by itself."""
+    are queued or in progress, which bounds memory. Every result is kept, however late.
+    Clips waiting longer than `report_slow_seconds` since they were queued are only reported
+    (at most every `report_every_seconds`). If a worker is killed (e.g. out of memory), its
+    clip never returns: the run keeps reporting it; stop it then and run again (finished
+    clips are skipped)."""
     if num_workers == 0:
         init(init_args)
         for clip in todo:
@@ -336,19 +515,20 @@ def iter_clips(todo, num_workers, init_args, init=_worker_init, run=_worker_run,
 
         for _ in range(max_waiting):
             submit()
+        last_report = 0.0
         while pending:
             try:
                 item = done.get(timeout=poll_seconds)
             except queue.Empty:
-                # submit time includes time queued behind other clips, so the limit is generous
-                lost = [c for c, t in pending.items() if time.time() - t > max_clip_seconds]
-                for clip_id in lost:
-                    del pending[clip_id]
-                    submit()
-                    yield {"id": clip_id, "error": f"no result after {max_clip_seconds}s (worker killed or stuck)"}
+                now = time.time()
+                slow = sorted((now - t, c) for c, t in pending.items() if now - t > report_slow_seconds)
+                if slow and now - last_report >= report_every_seconds:
+                    last_report = now
+                    print(f"[slow] {len(slow)} clip(s) queued or running for over {report_slow_seconds / 60:.0f} min "
+                          f"(results are never dropped): "
+                          + ", ".join(f"{c} ({w / 60:.0f} min)" for w, c in slow[::-1][:5]), flush=True)
                 continue
-            if pending.pop(item["id"], None) is None:
-                continue                           # late result for a clip already reported lost
+            pending.pop(item["id"], None)
             submit()
             yield item
 
@@ -427,15 +607,23 @@ def parse_args(argv=None):
     p.add_argument("--num-workers", type=int, default=max(1, (os.cpu_count() or 2) - 2),
                    help="CPU processes for steps 1-3")
     p.add_argument("--tmp-dir", default=None, help="for signer-cropped clips (e.g. /dev/shm)")
-    p.add_argument("--max-frames-per-clip", type=int, default=3000,
-                   help="skip (and log) longer clips: all their full-resolution frames are held in memory; 0 = no limit")
-    p.add_argument("--max-clip-minutes", type=float, default=60,
-                   help="report a clip as lost if no result after this long (e.g. its worker was killed)")
+    p.add_argument("--max-frames-per-clip", type=int, default=0,
+                   help="skip (and log) longer clips; 0 = no limit (default). Not in SHuBERT.")
+    p.add_argument("--report-slow-minutes", type=float, default=60,
+                   help="report clips queued or running longer than this; results are never dropped")
+    p.add_argument("--dino-in-main", action="store_true",
+                   help="old mode: workers send all crops of a clip to the main process for DINO (needs memory "
+                        "for all crops of a clip). Default: DINO runs in the workers on crops as they are made "
+                        "(same features)")
     p.add_argument("--out", required=True)
+    p.add_argument("--log-name", default=None,
+                   help="name for this run's log files (errors_<name>.txt, clip_stats_<name>.jsonl, summary_<name>.json) "
+                        "so earlier runs' logs in --out are kept; default: shard<shard>")
     p.add_argument("--overwrite", action="store_true")
     args = p.parse_args(argv)
     if not args.no_signer_crop and not args.yolo_model:
         p.error("give --yolo-model (SHuBERT step 1), or --no-signer-crop")
+    args.dino_in_workers = not args.dino_in_main
     return args
 
 
@@ -467,26 +655,32 @@ def main(argv=None):
             os.environ[var] = str(args.threads_per_worker)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     dtype = getattr(torch, args.dtype)
-    dino = {"face": load_dino(args.dino_face, device), "hand": load_dino(args.dino_hand, device)}
+    dino = None if args.dino_in_workers else \
+        {"face": load_dino(args.dino_face, device), "hand": load_dino(args.dino_hand, device)}
 
     stats = {"clips": 0, "frames": 0, "kept_frames": 0, "errors": 0, "dino": 0.0,
              "motion_ran": 0, "signer_crop_failed": 0, "given_box": 0, "found": np.zeros(len(STREAMS)), "cpu": {}}
-    errors = open(os.path.join(args.out, f"errors_shard{args.shard}.txt"), "a")
-    per_clip = open(os.path.join(args.out, f"clip_stats_shard{args.shard}.jsonl"), "a")
+    log = args.log_name or f"shard{args.shard}"
+    errors = open(os.path.join(args.out, f"errors_{log}.txt"), "a")
+    per_clip = open(os.path.join(args.out, f"clip_stats_{log}.jsonl"), "a")
     t_start = time.time()
-    for item in iter_clips(todo, args.num_workers, args, max_clip_seconds=args.max_clip_minutes * 60):
+    for item in iter_clips(todo, args.num_workers, args, report_slow_seconds=args.report_slow_minutes * 60):
         if "error" in item:
             stats["errors"] += 1
             errors.write(f"{item['id']}\t{item['error']}\n"); errors.flush()
+            print(f"[error] {item['id']}: {item['error'][:200]}", flush=True)
             continue
-        t0 = time.time()
-        feats = {}
-        for s in STREAMS:
-            model = dino["face"] if s in FACE_STREAMS else dino["hand"]
-            feats[s] = dino_embed(model, item["crops"][s], device, dtype, args.dino_batch_size)
-        if device.type == "cuda":
-            torch.cuda.synchronize()
-        t_dino = time.time() - t0
+        if "feats" in item:                    # DINO already ran in the worker
+            feats, t_dino = item["feats"], item["timing"].get("dino", 0.0)
+        else:
+            t0 = time.time()
+            feats = {}
+            for s in STREAMS:
+                model = dino["face"] if s in FACE_STREAMS else dino["hand"]
+                feats[s] = dino_embed(model, item["crops"][s], device, dtype, args.dino_batch_size)
+            if device.type == "cuda":
+                torch.cuda.synchronize()
+            t_dino = time.time() - t0
         stats["dino"] += t_dino
         save_clip(args.out, item, feats)
         for k, v in item["timing"].items():
@@ -504,7 +698,7 @@ def main(argv=None):
         stats["frames"] += item["num_frames_total"]
         stats["kept_frames"] += len(item["frame_index"])
         stats["found"] += item["found"].sum(0)
-        if stats["clips"] % 25 == 0 or stats["clips"] == len(todo):
+        if len(todo) < 1000 or stats["clips"] % 25 == 0 or stats["clips"] == len(todo):
             el = time.time() - t_start
             rate = stats["clips"] / el
             print(f"{stats['clips']}/{len(todo)} clips, {stats['frames'] / el:.0f} frames/s, "
@@ -529,7 +723,7 @@ def main(argv=None):
         "available_clips": total_available,
         "estimated_hours_for_all_available": (total_available / rate / 3600) if rate else None,
     }
-    with open(os.path.join(args.out, f"summary_shard{args.shard}.json"), "w") as f:
+    with open(os.path.join(args.out, f"summary_{log}.json"), "w") as f:
         json.dump(summary, f, indent=2)
     print(json.dumps(summary, indent=2))
 
