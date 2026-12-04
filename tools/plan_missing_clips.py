@@ -58,6 +58,7 @@ def main(argv=None):
 
     from extract_features import index_videos
     ids = []
+    print("reading manifests ...", flush=True)
     for m in args.manifest:
         with open(m) as f:
             ids += [json.loads(l)["id"] for l in f if l.strip()]
@@ -65,10 +66,12 @@ def main(argv=None):
     missing = [i for i in ids if not os.path.exists(os.path.join(args.feat_dir, i + ".npz"))]
     print(f"{len(ids)} clips in the manifests, {len(missing)} without a feature file", flush=True)
     t0 = time.time()
+    print(f"indexing videos in {args.video_dir} (can take a few minutes) ...", flush=True)
     index = index_videos(args.video_dir)
     print(f"indexed {len(index)} videos in {time.time() - t0:.0f}s", flush=True)
 
     per_worker = args.ram_gb / max(1, args.workers)
+    t0 = time.time()
     groups = {"parallel": [], "alone": [], "too_big": [], "no_video": []}
     for k, cid in enumerate(missing, 1):
         hdr = video_header(index[cid]) if cid in index else None
@@ -78,8 +81,9 @@ def main(argv=None):
             gb = signer_crop_gb(hdr["frames"], hdr["width"], hdr["height"])
             rec = {"id": cid, **hdr, "signer_crop_gb": round(gb, 2)}
             groups["parallel" if gb <= per_worker else "alone" if gb <= args.ram_gb else "too_big"].append(rec)
-        if k % 50 == 0 or k == len(missing):
-            print(f"  read {k}/{len(missing)} video headers", flush=True)
+        if k % 10 == 0 or k == len(missing):
+            el = time.time() - t0
+            print(f"  read {k}/{len(missing)} video headers ({el:.0f}s)", flush=True)
 
     os.makedirs(args.out_dir, exist_ok=True)
     for g, recs in groups.items():

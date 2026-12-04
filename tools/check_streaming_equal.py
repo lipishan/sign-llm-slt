@@ -47,20 +47,29 @@ def main(argv=None):
     xargs = ef.parse_args(extract_argv)
 
     import torch
+    print(f"indexing videos in {xargs.video_dir} ...", flush=True)
+    t_idx = time.time()
     index = ef.index_videos(xargs.video_dir)
+    print(f"  {len(index)} videos ({time.time() - t_idx:.0f}s)", flush=True)
     done = {f[:-4] for f in os.listdir(args.feat_dir) if f.endswith(".npz") and not f.endswith(".partial.npz")}
     ids = sorted(random.Random(args.seed).sample(sorted(done & set(index)), args.num_clips))
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     dtype = getattr(torch, xargs.dtype)
+    print(f"loading DINO models on {device} ...", flush=True)
     models = {"face": ef.load_dino(xargs.dino_face, device), "hand": ef.load_dino(xargs.dino_hand, device)}
+    print(f"comparing {len(ids)} clips; each is processed twice (whole clip, then in parts)", flush=True)
 
     report, n_same = [], 0
     t0 = time.time()
     for k, cid in enumerate(ids, 1):
+        print(f"[{k}/{len(ids)}] {cid}: whole-clip run ...", flush=True)
+        tc = time.time()
         with contextlib.redirect_stdout(io.StringIO()):
             old = ef.ClipCropper(xargs)(cid, index[cid])                       # whole clip, as the run did
         old_feats = {s: ef.dino_embed(models["face"] if s in ef.FACE_STREAMS else models["hand"],
                                       old["crops"][s], device, dtype, xargs.dino_batch_size) for s in ef.STREAMS}
+        print(f"[{k}/{len(ids)}] {cid}: whole-clip run done in {time.time() - tc:.0f}s; in-parts run ...", flush=True)
+        tc = time.time()
         with contextlib.redirect_stdout(io.StringIO()):
             new = ef.ClipCropper(xargs)(cid, index[cid], features=ef.DinoSink(models, device, dtype,
                                                                               xargs.dino_batch_size))
@@ -74,8 +83,9 @@ def main(argv=None):
         report.append({"id": cid, "frames": int(old["num_frames_total"]), "identical": ok,
                        "differs": [c for c, v in checks.items() if not v]})
         el = time.time() - t0
-        print(f"[{k}/{len(ids)}] {cid}: {old['num_frames_total']} frames  {'IDENTICAL' if ok else 'DIFFERENT: ' + ', '.join(report[-1]['differs'])}"
-              f"  | left ~{el / k * (len(ids) - k) / 60:.1f} min", flush=True)
+        print(f"[{k}/{len(ids)}] {cid}: {old['num_frames_total']} frames, in-parts run {time.time() - tc:.0f}s -> "
+              f"{'IDENTICAL' if ok else 'DIFFERENT: ' + ', '.join(report[-1]['differs'])}"
+              f"  | elapsed {el / 60:.1f} min, left ~{el / k * (len(ids) - k) / 60:.1f} min", flush=True)
     with open(args.report, "w") as f:
         json.dump(report, f, indent=2)
     print(f"\n{n_same}/{len(ids)} clips identical (features, detections, boxes, body points, frame counts); "
