@@ -1,5 +1,5 @@
-"""Check that the new way of processing a clip (read in parts, DINO on the crops as they are
-made) gives exactly the same output as the way the existing features were made (whole clip
+"""Check that the new way of processing a clip (read in parts, crops sent in groups of
+--dino-batch-size frames, DINO on each group) gives exactly the same output as the way the existing features were made (whole clip
 in memory, then DINO), on real clips. Each run uses a fresh MediaPipe, so its memory of
 earlier clips does not differ between the two. Nothing is written except the report.
 
@@ -14,6 +14,7 @@ import contextlib
 import io
 import json
 import os
+import queue
 import random
 import sys
 import time
@@ -70,10 +71,14 @@ def main(argv=None):
                                       old["crops"][s], device, dtype, xargs.dino_batch_size) for s in ef.STREAMS}
         print(f"[{k}/{len(ids)}] {cid}: whole-clip run done in {time.time() - tc:.0f}s; in-parts run ...", flush=True)
         tc = time.time()
-        with contextlib.redirect_stdout(io.StringIO()):
-            new = ef.ClipCropper(xargs)(cid, index[cid], features=ef.DinoSink(models, device, dtype,
-                                                                              xargs.dino_batch_size))
-        checks = {f"features_{s}": same(old_feats[s], new["feats"][s]) for s in ef.STREAMS}
+        q = queue.Queue()                                                       # as in the run: crops in groups,
+        with contextlib.redirect_stdout(io.StringIO()):                         # DINO on each group
+            new = ef.ClipCropper(xargs)(cid, index[cid], features=ef.GroupSender(q, cid, xargs.dino_batch_size))
+        col = ef.GroupCollector(models, device, dtype, xargs.dino_batch_size)
+        while not q.empty():
+            col.add(q.get())
+        new_feats, _ = col.take(cid, new["n_groups"])
+        checks = {f"features_{s}": same(old_feats[s], new_feats[s]) for s in ef.STREAMS}
         for key in ("found", "brow_eye", "body", "frame_index", "fps", "num_frames_total", "signer_crop_ok"):
             checks[key] = same(old[key], new[key])
         for key in old["boxes"]:

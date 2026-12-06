@@ -11,8 +11,9 @@ Per clip (SHuBERT QUICKSTART order, their code imported unchanged where possible
 
 Differences from their scripts, all for speed or time alignment:
   * crops are not written to mp4 and decoded again, as theirs are; by default the cropped
-    clip is read in parts and DINO runs in the worker on the crops as they are made, so a
-    clip's crops are never all in memory (--dino-in-main: older mode, same features);
+    clip is read in parts and its crops go to the main process in groups of 512 frames as
+    they are made, where DINO runs, so a clip's crops are never all in memory
+    (--whole-clip-crops: mode of the first run, same features);
     the signer crop-out holds the whole clip in memory, as theirs does;
   * frames before the first detection get a black crop (theirs drops those frames,
     which would misalign the streams with the SMPL-X body stream);
@@ -276,36 +277,70 @@ class CropStream:
         self._emit(t)
 
 
-class DinoSink:
-    """Takes the crops of each kept frame (from CropStream) and runs DINO on them in batches of
-    `batch_size` frames per stream, the same batches dino_embed() makes over a whole clip, so
-    the features are identical; only `batch_size` frames of crops per stream are in memory."""
+class GroupSender:
+    """Worker side of reading a clip in parts: takes the crops of each kept frame (from CropStream)
+    and puts them on `out`, a queue to the main process, in groups of `batch_size` frames: the same
+    batches dino_embed() makes over a whole clip. DINO runs only in the main process, as in the
+    first run. Only a few groups are in memory at a time (the queue has a size limit)."""
 
-    def __init__(self, models, device, dtype, batch_size):
-        self.models, self.device, self.dtype, self.bs = models, device, dtype, batch_size
+    def __init__(self, out, clip_id, batch_size):
+        self.out, self.clip_id, self.bs = out, clip_id, batch_size
         self.buf = {s: [] for s in STREAMS}
-        self.out = {s: [] for s in STREAMS}
-        self.seconds = 0.0
+        self.n_groups, self.seconds = 0, 0.0          # seconds = time spent waiting on a full queue
 
-    def _flush(self, s):
-        if not self.buf[s]:
+    def _send(self):
+        if not self.buf[STREAMS[0]]:
             return
         t0 = time.time()
-        model = self.models["face"] if s in FACE_STREAMS else self.models["hand"]
-        self.out[s].append(dino_embed(model, np.stack(self.buf[s]), self.device, self.dtype, self.bs))
-        self.buf[s] = []
+        self.out.put((self.clip_id, self.n_groups, {s: np.stack(self.buf[s]) for s in STREAMS}))
         self.seconds += time.time() - t0
+        self.n_groups += 1
+        self.buf = {s: [] for s in STREAMS}
 
     def __call__(self, j, crops):
         for s in STREAMS:
             self.buf[s].append(crops[s])
-            if len(self.buf[s]) == self.bs:
-                self._flush(s)
+        if len(self.buf[STREAMS[0]]) == self.bs:
+            self._send()
 
     def finish(self):
-        for s in STREAMS:
-            self._flush(s)
-        return {s: np.concatenate(self.out[s]) if self.out[s] else np.zeros((0, 384), np.float16) for s in STREAMS}
+        self._send()
+        return self.n_groups
+
+
+class GroupCollector:
+    """Main side: runs DINO on each group as it arrives and puts each clip's features together
+    in order. The features equal dino_embed() over the whole clip (same batches)."""
+
+    def __init__(self, models, device, dtype, batch_size):
+        self.models, self.device, self.dtype, self.bs = models, device, dtype, batch_size
+        self.parts, self.seconds, self.dropped = {}, {}, set()
+
+    def add(self, msg):
+        clip_id, idx, crops = msg
+        if clip_id in self.dropped:
+            return
+        t0 = time.time()
+        feats = {s: dino_embed(self.models["face"] if s in FACE_STREAMS else self.models["hand"],
+                               crops[s], self.device, self.dtype, self.bs) for s in STREAMS}
+        self.parts.setdefault(clip_id, {})[idx] = feats
+        self.seconds[clip_id] = self.seconds.get(clip_id, 0.0) + time.time() - t0
+
+    def count(self, clip_id):
+        return len(self.parts.get(clip_id, {}))
+
+    def take(self, clip_id, n_groups):
+        parts = self.parts.pop(clip_id, {})
+        if sorted(parts) != list(range(n_groups)):
+            raise RuntimeError(f"{clip_id}: got crop groups {sorted(parts)}, expected 0..{n_groups - 1}")
+        feats = {s: np.concatenate([parts[i][s] for i in range(n_groups)]) if n_groups
+                 else np.zeros((0, 384), np.float16) for s in STREAMS}
+        return feats, self.seconds.pop(clip_id, 0.0)
+
+    def drop(self, clip_id):
+        self.parts.pop(clip_id, None)
+        self.seconds.pop(clip_id, None)
+        self.dropped.add(clip_id)
 
 
 POSE_IDX = [0, 11, 12, 13, 14, 15, 16]          # nose, shoulders, elbows, wrists (body_features.py)
@@ -366,8 +401,8 @@ class ClipCropper:
 
     def __call__(self, clip_id, path, features=None, chunk=256):
         """features=None: as before, all crops of the clip are returned ("crops").
-        features=DinoSink(...): the cropped clip is read `chunk` frames at a time and crops go
-        to DINO as they are made; the features are returned ("feats") and memory stays small.
+        features=GroupSender(...): the cropped clip is read `chunk` frames at a time and its crops
+        are sent to the main process in groups as they are made ("n_groups" is returned); memory stays small.
         Both give the same crops and features. The signer crop-out holds the whole clip, as SHuBERT's does."""
         import decord
         from signer_crop import signer_crop
@@ -451,9 +486,9 @@ class ClipCropper:
         del vr
         if src != path:
             os.remove(src)
-        feats = features.finish()
-        timing.update(decode=t_decode, mediapipe=t_mp, crops=t_rest - features.seconds, dino=features.seconds)
-        return {"id": clip_id, "feats": feats, "found": stream.found, "brow_eye": stream.brow_eye,
+        n_groups = features.finish()
+        timing.update(decode=t_decode, mediapipe=t_mp, crops=t_rest - features.seconds, queue_wait=features.seconds)
+        return {"id": clip_id, "n_groups": n_groups, "found": stream.found, "brow_eye": stream.brow_eye,
                 "boxes": stream.boxes, "body": stream.body, "frame_index": np.array(stream.keep), "fps": fps,
                 "num_frames_total": n, "signer_crop_ok": signer_ok, "timing": timing, "info": info}
 
@@ -461,13 +496,10 @@ class ClipCropper:
 _WORKER = {}
 
 
-def _worker_init(args):
+def _worker_init(args, side=None):
+    """No DINO here: it runs in the main process. `side` is the queue for crop groups (reading in parts)."""
     _WORKER["cropper"] = ClipCropper(args)
-    if getattr(args, "dino_in_workers", False):              # DINO next to the crops: they never leave the worker
-        import torch
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        models = {"face": load_dino(args.dino_face, device), "hand": load_dino(args.dino_hand, device)}
-        _WORKER["dino"] = (models, device, getattr(torch, args.dtype), args.dino_batch_size)
+    _WORKER["args"], _WORKER["side"] = args, side
 
 
 def _worker_run(clip):
@@ -476,35 +508,57 @@ def _worker_run(clip):
     clip_id, path = clip
     try:
         with contextlib.redirect_stdout(io.StringIO()):     # their code prints per frame
-            if "dino" in _WORKER:
-                return _WORKER["cropper"](clip_id, path, features=DinoSink(*_WORKER["dino"]))
+            if _WORKER.get("side") is not None:
+                sender = GroupSender(_WORKER["side"], clip_id, _WORKER["args"].dino_batch_size)
+                return _WORKER["cropper"](clip_id, path, features=sender)
             return _WORKER["cropper"](clip_id, path)
     except Exception as e:                                  # log and move on, like their problem files
         return {"id": clip_id, "error": f"{type(e).__name__}: {e}"}
 
 
+class RunStopped(RuntimeError):
+    """The run cannot go on (workers keep dying, or nothing happens for too long)."""
+
+
 def iter_clips(todo, num_workers, init_args, init=_worker_init, run=_worker_run, max_waiting=None,
-               report_slow_seconds=3600, poll_seconds=30, report_every_seconds=600):
+               report_slow_seconds=3600, poll_seconds=30, report_every_seconds=600,
+               on_side=None, ready=None, side_size=None, stall_seconds=3600, max_restarts=None):
     """Yield processed clips in the order they finish (not input order, so one long clip
     never stalls the other workers). At most `max_waiting` clips (default 2 per worker)
-    are queued or in progress, which bounds memory. Every result is kept, however late.
-    Clips waiting longer than `report_slow_seconds` since they were queued are only reported
-    (at most every `report_every_seconds`). If a worker is killed (e.g. out of memory), its
-    clip never returns: the run keeps reporting it; stop it then and run again (finished
-    clips are skipped)."""
+    are queued or in progress, which bounds memory. Every result is kept, however late;
+    clips waiting longer than `report_slow_seconds` are only reported.
+
+    on_side / ready (reading clips in parts): workers put crop groups on a queue (at most
+    `side_size` groups, default 2 per worker); each group is handed to on_side(msg) in this
+    process while waiting, and a clip is yielded once ready(item) says all its groups arrived.
+
+    Stops with RunStopped (never waits forever): if worker processes die more than
+    `max_restarts` times (default: the number of workers), or if no clip finishes and no
+    crop group arrives for `stall_seconds`. A dying worker is reported each time; the clip it
+    had never returns, so the run would otherwise wait forever."""
+    import queue
+    side_mode = on_side is not None
+    ready = ready or (lambda item: True)
     if num_workers == 0:
-        init(init_args)
+        side = queue.Queue() if side_mode else None
+        init(init_args, side) if side_mode else init(init_args)
         for clip in todo:
-            yield run(clip)
+            item = run(clip)
+            while side_mode and not side.empty():
+                on_side(side.get())
+            yield item
         return
     import multiprocessing as mp
-    import queue
+    ctx = mp.get_context("spawn")
     done = queue.Queue()
     clips = iter(todo)
     max_waiting = max_waiting or 2 * num_workers
-    pending = {}                                   # clip id -> submit time
+    max_restarts = num_workers if max_restarts is None else max_restarts
+    side = ctx.Queue(maxsize=side_size or 2 * num_workers) if side_mode else None
+    pending, held = {}, []                         # clip id -> submit time; results waiting for groups
+    initargs = (init_args, side) if side_mode else (init_args,)
 
-    with mp.get_context("spawn").Pool(num_workers, initializer=init, initargs=(init_args,)) as pool:
+    with ctx.Pool(num_workers, initializer=init, initargs=initargs) as pool:
         def submit():
             clip = next(clips, None)
             if clip is None:
@@ -513,14 +567,45 @@ def iter_clips(todo, num_workers, init_args, init=_worker_init, run=_worker_run,
             pool.apply_async(run, (clip,), callback=done.put,
                              error_callback=lambda e, c=clip: done.put({"id": c[0], "error": repr(e)}))
 
+        def drain():
+            got = 0
+            while side_mode:
+                try:
+                    on_side(side.get_nowait())
+                except queue.Empty:
+                    break
+                got += 1
+            return got
+
+        seen = {p.pid for p in pool._pool}
+        restarts = 0
         for _ in range(max_waiting):
             submit()
         last_report = 0.0
-        while pending:
+        last_progress = time.time()
+        while pending or held:
+            if drain():
+                last_progress = time.time()
+            for item in [h for h in held if ready(h)]:
+                held.remove(item)
+                yield item
             try:
-                item = done.get(timeout=poll_seconds)
+                item = done.get(timeout=1.0 if side_mode else poll_seconds)
             except queue.Empty:
                 now = time.time()
+                pids = {p.pid for p in pool._pool}
+                new = pids - seen
+                if new:
+                    seen |= pids
+                    restarts += len(new)
+                    print(f"[worker died] {len(new)} worker process(es) ended unexpectedly and were restarted "
+                          f"({restarts} so far); the clip a dead worker had will not return", flush=True)
+                    if restarts > max_restarts:
+                        raise RunStopped(f"workers died {restarts} times (limit {max_restarts}); stopping the run. "
+                                         f"Clips not finished: {sorted(pending)[:10]}")
+                if now - last_progress > stall_seconds:
+                    raise RunStopped(f"no clip finished and no crops arrived for {stall_seconds / 60:.0f} min; "
+                                     f"stopping the run. Clips not finished: {sorted(pending)[:10]}")
                 slow = sorted((now - t, c) for c, t in pending.items() if now - t > report_slow_seconds)
                 if slow and now - last_report >= report_every_seconds:
                     last_report = now
@@ -528,9 +613,13 @@ def iter_clips(todo, num_workers, init_args, init=_worker_init, run=_worker_run,
                           f"(results are never dropped): "
                           + ", ".join(f"{c} ({w / 60:.0f} min)" for w, c in slow[::-1][:5]), flush=True)
                 continue
+            last_progress = time.time()
             pending.pop(item["id"], None)
             submit()
-            yield item
+            if "error" in item or ready(item):
+                yield item
+            else:
+                held.append(item)
 
 
 # ------------------------------------------------------------------ step 4 (GPU)
@@ -611,10 +700,15 @@ def parse_args(argv=None):
                    help="skip (and log) longer clips; 0 = no limit (default). Not in SHuBERT.")
     p.add_argument("--report-slow-minutes", type=float, default=60,
                    help="report clips queued or running longer than this; results are never dropped")
-    p.add_argument("--dino-in-main", action="store_true",
-                   help="old mode: workers send all crops of a clip to the main process for DINO (needs memory "
-                        "for all crops of a clip). Default: DINO runs in the workers on crops as they are made "
-                        "(same features)")
+    p.add_argument("--whole-clip-crops", action="store_true",
+                   help="mode of the first run: a worker holds all crops of a clip and sends them at the end. "
+                        "Default: the cropped clip is read in parts and crops are sent in groups of "
+                        "--dino-batch-size frames as they are made (same features, small memory). "
+                        "DINO runs in the main process either way")
+    p.add_argument("--stall-minutes", type=float, default=60,
+                   help="stop the run if no clip finishes and no crops arrive for this long")
+    p.add_argument("--max-worker-restarts", type=int, default=None,
+                   help="stop the run if worker processes die more often than this (default: --num-workers)")
     p.add_argument("--out", required=True)
     p.add_argument("--log-name", default=None,
                    help="name for this run's log files (errors_<name>.txt, clip_stats_<name>.jsonl, summary_<name>.json) "
@@ -623,7 +717,6 @@ def parse_args(argv=None):
     args = p.parse_args(argv)
     if not args.no_signer_crop and not args.yolo_model:
         p.error("give --yolo-model (SHuBERT step 1), or --no-signer-crop")
-    args.dino_in_workers = not args.dino_in_main
     return args
 
 
@@ -655,8 +748,10 @@ def main(argv=None):
             os.environ[var] = str(args.threads_per_worker)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     dtype = getattr(torch, args.dtype)
-    dino = None if args.dino_in_workers else \
-        {"face": load_dino(args.dino_face, device), "hand": load_dino(args.dino_hand, device)}
+    print(f"loading DINO models on {device} (main process) ...", flush=True)
+    dino = {"face": load_dino(args.dino_face, device), "hand": load_dino(args.dino_hand, device)}
+    collector = GroupCollector(dino, device, dtype, args.dino_batch_size)
+    in_parts = not args.whole_clip_crops
 
     stats = {"clips": 0, "frames": 0, "kept_frames": 0, "errors": 0, "dino": 0.0,
              "motion_ran": 0, "signer_crop_failed": 0, "given_box": 0, "found": np.zeros(len(STREAMS)), "cpu": {}}
@@ -664,14 +759,28 @@ def main(argv=None):
     errors = open(os.path.join(args.out, f"errors_{log}.txt"), "a")
     per_clip = open(os.path.join(args.out, f"clip_stats_{log}.jsonl"), "a")
     t_start = time.time()
-    for item in iter_clips(todo, args.num_workers, args, report_slow_seconds=args.report_slow_minutes * 60):
+    stopped = None
+    clip_iter = iter_clips(todo, args.num_workers, args, report_slow_seconds=args.report_slow_minutes * 60,
+                           on_side=collector.add if in_parts else None,
+                           ready=(lambda it: collector.count(it["id"]) >= it.get("n_groups", 0)) if in_parts else None,
+                           stall_seconds=args.stall_minutes * 60, max_restarts=args.max_worker_restarts)
+    while True:
+        try:
+            item = next(clip_iter)
+        except StopIteration:
+            break
+        except RunStopped as e:
+            stopped = str(e)
+            print(f"\n[STOPPED] {stopped}\n", flush=True)
+            break
         if "error" in item:
+            collector.drop(item["id"])
             stats["errors"] += 1
             errors.write(f"{item['id']}\t{item['error']}\n"); errors.flush()
             print(f"[error] {item['id']}: {item['error'][:200]}", flush=True)
             continue
-        if "feats" in item:                    # DINO already ran in the worker
-            feats, t_dino = item["feats"], item["timing"].get("dino", 0.0)
+        if "n_groups" in item:                 # crops came in groups; DINO ran on each as it arrived
+            feats, t_dino = collector.take(item["id"], item["n_groups"])
         else:
             t0 = time.time()
             feats = {}
@@ -708,6 +817,7 @@ def main(argv=None):
     n = max(1, stats["clips"])
     rate = stats["clips"] / el if el > 0 else 0.0
     summary = {
+        "stopped": stopped, "clips_to_process": len(todo),
         "clips": stats["clips"], "errors": stats["errors"], "frames": stats["frames"],
         "kept_frames": stats["kept_frames"], "wall_hours": el / 3600,
         "clips_per_hour": rate * 3600, "frames_per_second": stats["frames"] / max(el, 1e-9),
@@ -726,6 +836,8 @@ def main(argv=None):
     with open(os.path.join(args.out, f"summary_{log}.json"), "w") as f:
         json.dump(summary, f, indent=2)
     print(json.dumps(summary, indent=2))
+    if stopped:
+        sys.exit(f"run stopped: {stopped}")
 
 
 if __name__ == "__main__":

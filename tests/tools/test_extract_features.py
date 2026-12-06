@@ -161,7 +161,7 @@ def test_main_end_to_end_with_fakes(tmp_path, monkeypatch):
     monkeypatch.setattr(ef, "load_dino", lambda path, device: FakeDino())
     common = ["--shubert-repo", "x", "--video-dir", str(vids), "--face-model", "f", "--hand-model", "h",
               "--no-signer-crop", "--dino-face", "df", "--dino-hand", "dh", "--num-workers", "0",
-              "--dtype", "float32", "--dino-in-main", "--out", str(tmp_path / "feats")]
+              "--dtype", "float32", "--whole-clip-crops", "--out", str(tmp_path / "feats")]
     ef.main(common + ["--num-clips", "all"])
     done = sorted(os.listdir(tmp_path / "feats"))
     assert [d for d in done if d.endswith(".npz")] == [f"clip{i}.npz" for i in range(5)]
@@ -338,19 +338,39 @@ class _FakeDino:
         return self.lin(x.mean(dim=(2, 3)))
 
 
-def test_dino_sink_matches_dino_embed():
+def _send_and_collect(T, crops, model, bs):
+    import queue
     import torch
-    rng = np.random.default_rng(0)
-    T = 11
+    q = queue.Queue()
+    sender = ef.GroupSender(q, "clip", bs)
+    for j in range(T):
+        sender(j, {s: crops[s][j] for s in ef.STREAMS})
+    n = sender.finish()
+    col = ef.GroupCollector({"face": model, "hand": model}, torch.device("cpu"), torch.float16, bs)
+    while not q.empty():
+        col.add(q.get())
+    return col.take("clip", n)[0], n
+
+
+@pytest.mark.parametrize("T", [1, 4, 11, 12])
+def test_groups_match_dino_embed_over_whole_clip(T):
+    import torch
+    rng = np.random.default_rng(T)
     crops = {s: rng.integers(0, 255, (T, 224, 224, 3), dtype=np.uint8) for s in ef.STREAMS}
     model = _FakeDino()
     whole = {s: ef.dino_embed(model, crops[s], torch.device("cpu"), torch.float16, 4) for s in ef.STREAMS}
-    sink = ef.DinoSink({"face": model, "hand": model}, torch.device("cpu"), torch.float16, 4)
-    for j in range(T):
-        sink(j, {s: crops[s][j] for s in ef.STREAMS})
-    got = sink.finish()
+    got, n = _send_and_collect(T, crops, model, 4)
+    assert n == -(-T // 4)
     for s in ef.STREAMS:
         assert got[s].dtype == np.float16 and np.array_equal(got[s], whole[s])
+
+
+def test_group_collector_rejects_missing_groups():
+    import torch
+    col = ef.GroupCollector({"face": _FakeDino(), "hand": _FakeDino()}, torch.device("cpu"), torch.float16, 4)
+    col.add(("c", 1, {s: np.zeros((4, 224, 224, 3), np.uint8) for s in ef.STREAMS}))
+    with pytest.raises(RuntimeError, match="expected 0..1"):
+        col.take("c", 2)
 
 
 def test_clip_cropper_streaming_matches_whole_clip(monkeypatch):
@@ -389,10 +409,15 @@ def test_clip_cropper_streaming_matches_whole_clip(monkeypatch):
     model = _FakeDino()
     old = make()("clip", "x.mp4")
     old_feats = {s: ef.dino_embed(model, old["crops"][s], torch.device("cpu"), torch.float16, 4) for s in ef.STREAMS}
-    sink = ef.DinoSink({"face": model, "hand": model}, torch.device("cpu"), torch.float16, 4)
-    new = make()("clip", "x.mp4", features=sink, chunk=5)
+    import queue
+    q = queue.Queue()
+    new = make()("clip", "x.mp4", features=ef.GroupSender(q, "clip", 4), chunk=5)
+    col = ef.GroupCollector({"face": model, "hand": model}, torch.device("cpu"), torch.float16, 4)
+    while not q.empty():
+        col.add(q.get())
+    new_feats, _ = col.take("clip", new["n_groups"])
     for s in ef.STREAMS:
-        assert np.array_equal(new["feats"][s], old_feats[s])
+        assert np.array_equal(new_feats[s], old_feats[s])
     for k in ("found", "body", "frame_index"):
         assert np.array_equal(new[k], old[k])
     assert np.array_equal(new["brow_eye"], old["brow_eye"], equal_nan=True)
@@ -401,8 +426,9 @@ def test_clip_cropper_streaming_matches_whole_clip(monkeypatch):
     assert new["fps"] == old["fps"] and new["num_frames_total"] == old["num_frames_total"] == n
 
 
-def test_main_end_to_end_dino_in_workers(tmp_path, monkeypatch):
-    """Default mode: DINO runs where the crops are made; saved features equal the old mode's."""
+def test_main_end_to_end_in_parts(tmp_path, monkeypatch):
+    """Default mode (crops sent in groups, DINO in the main process) saves the same features as the
+    first run's mode."""
     import torch
     vids = tmp_path / "videos"
     vids.mkdir()
@@ -425,7 +451,7 @@ def test_main_end_to_end_dino_in_workers(tmp_path, monkeypatch):
                 for t in range(len(frames)):
                     st.push(t, frames[t], landmarks[t])
                 found, brow, boxes, keep = st.found, st.brow_eye, st.boxes, np.array(st.keep)
-                out = {"feats": features.finish()}
+                out = {"n_groups": features.finish()}
             return {"id": clip_id, **out, "found": found, "brow_eye": brow, "boxes": boxes,
                     "body": np.zeros((len(keep), 14), np.float32), "frame_index": keep, "fps": 30.0,
                     "num_frames_total": len(frames), "signer_crop_ok": True, "timing": {}}
@@ -437,8 +463,64 @@ def test_main_end_to_end_dino_in_workers(tmp_path, monkeypatch):
               "--no-signer-crop", "--dino-face", "df", "--dino-hand", "dh", "--num-workers", "0",
               "--dino-batch-size", "4", "--num-clips", "all"]
     ef.main(common + ["--out", str(tmp_path / "new")])
-    ef.main(common + ["--dino-in-main", "--out", str(tmp_path / "old")])
+    ef.main(common + ["--whole-clip-crops", "--out", str(tmp_path / "old")])
     for i in range(3):
         a, b = np.load(tmp_path / "new" / f"clip{i}.npz"), np.load(tmp_path / "old" / f"clip{i}.npz")
         for s in ef.STREAMS:
             assert a[s].shape == (9, 384) and np.array_equal(a[s], b[s])
+
+
+# ------------------------------------------------------------------ pool with real worker processes
+def _with_alarm(seconds, fn):
+    import signal
+
+    def boom(*a):
+        raise TimeoutError("iter_clips did not stop by itself")
+    old = signal.signal(signal.SIGALRM, boom)
+    signal.alarm(seconds)
+    try:
+        return fn()
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, old)
+
+
+def test_iter_clips_crop_groups_with_real_workers():
+    import _fake_pool_workers as fw
+    todo = [(f"c{i}", "") for i in range(8)]
+    got = {}
+
+    def on_side(msg):
+        got.setdefault(msg[0], []).append(msg[1])
+    out = _with_alarm(120, lambda: list(ef.iter_clips(
+        todo, num_workers=3, init_args={"delay": {}}, init=fw.init, run=fw.run, on_side=on_side,
+        ready=lambda it: len(got.get(it["id"], [])) >= it.get("n_groups", 0), side_size=2)))
+    assert sorted(o["id"] for o in out) == sorted(c[0] for c in todo)
+    for o in out:                                   # a clip is only yielded once all its groups arrived
+        assert sorted(got[o["id"]]) == [0, 1, 2]
+
+
+def test_iter_clips_stops_when_workers_keep_dying(capsys):
+    import _fake_pool_workers as fw
+    with pytest.raises(ef.RunStopped, match="workers died"):
+        _with_alarm(120, lambda: list(ef.iter_clips(
+            [(f"c{i}", "") for i in range(4)], num_workers=2, init_args={"delay": {}, "die_at_start": True},
+            init=fw.init, run=fw.run, poll_seconds=0.2)))
+    assert "[worker died]" in capsys.readouterr().out
+
+
+def test_iter_clips_stops_when_a_dead_workers_clip_never_returns(capsys):
+    import _fake_pool_workers as fw
+    with pytest.raises(ef.RunStopped, match="crash"):
+        _with_alarm(120, lambda: list(ef.iter_clips(
+            [("crash", "")] + [(f"c{i}", "") for i in range(4)], num_workers=2, init_args={"delay": {}},
+            init=fw.init, run=fw.run, poll_seconds=0.2, stall_seconds=3, max_restarts=5)))
+    assert "[worker died]" in capsys.readouterr().out
+
+
+def test_iter_clips_stops_when_nothing_happens():
+    import _fake_pool_workers as fw
+    with pytest.raises(ef.RunStopped, match="no clip finished"):
+        _with_alarm(120, lambda: list(ef.iter_clips(
+            [("slow", "")], num_workers=1, init_args={"delay": {"slow": 30}}, init=fw.init, run=fw.run,
+            poll_seconds=0.2, stall_seconds=2)))
