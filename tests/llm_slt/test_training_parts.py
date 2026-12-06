@@ -169,3 +169,13 @@ def test_timing_run(tmp_path, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "[timing] batch 1/" in out and "tokens/s" in out and "nothing saved" in out
     assert not (tmp_path / "run" / "checkpoint_best.pt").exists()
+
+
+def test_merge_repeated_captions():
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "tools"))
+    from merge_repeated_captions import merge_rows
+    rows = [{"id": "a", "text": "one.", "num_frames": 5}, {"id": "b", "text": "hi", "num_frames": 3},
+            {"id": "a", "text": "two.", "num_frames": 5}, {"id": "c", "text": "x"}, {"id": "c", "text": "x"}]
+    out = merge_rows(rows)
+    assert out == [{"id": "a", "text": "one. two.", "num_frames": 5}, {"id": "b", "text": "hi", "num_frames": 3},
+                   {"id": "c", "text": "x"}]
