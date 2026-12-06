@@ -23,7 +23,7 @@ FT_ARGS=${FULL_FT:+--full-finetune}
 TIMING_ARGS=${TIMING_RUN:+--timing-run ${TIMING_RUN}}
 RESUME_ARGS=${RESUME:+--resume}
 if [ "${STAGE}" = 1 ]; then
-    DATA=${DATA:-data/llm/ytasl_final_merged};   FEAT_ROOT=${FEAT_ROOT:-/mnt/pub2/features/SL/ytasl}
+    DATA=${DATA:-data/llm/ytasl_fixed_merged};   FEAT_ROOT=${FEAT_ROOT:-/mnt/pub2/features/SL/ytasl}
 else
     DATA=${DATA:-data/llm/openasl_final}; FEAT_ROOT=${FEAT_ROOT:-/mnt/pub2/features/SL/openasl}
 fi

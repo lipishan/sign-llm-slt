@@ -207,3 +207,16 @@ def test_resume_refuses_different_settings(tmp_path, monkeypatch):
     main(b + ["--max-tokens", "200", "--epochs", "1", "--eval-max-samples", "2", "--stop-after-steps", "1"])
     with pytest.raises(SystemExit, match="max_tokens"):
         main(b + ["--max-tokens", "300", "--epochs", "1", "--eval-max-samples", "2", "--resume"])
+
+
+def test_fix_captions_rules():
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "tools"))
+    from fix_captions import LETTER_RE, restore, strip_tags
+    assert strip_tags("this is called the <u> immune system</u> .") == "this is called the immune system ."
+    assert strip_tags("<shaking head> feel good today") == "feel good today"
+    cap = "got it down to $00 per person... about 1⁄4 or 0/0!"
+    srt = ["We got it down to $25 per person… about ¼ or 1/6!"]
+    assert restore(cap, srt) == ("got it down to $25 per person... about 1⁄4 or 1/6!", "restored")
+    assert restore("in 0000", ["In 2019 and in 2020"])[1] == "ambiguous"     # two different spans: unchanged
+    assert restore("in 2019", ["In 2019"])[1] == "not_found"                  # already restored: left alone
+    assert not LETTER_RE.search("0.") and not LETTER_RE.search("???") and LETTER_RE.search("ok!")
