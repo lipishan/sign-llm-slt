@@ -66,7 +66,7 @@ def test_load_features_smplx_aligned(tmp_path):
     assert tuple(s["body"].shape) == (30, 66)
 
 
-def test_dataset_skips_missing_and_strides(tmp_path):
+def test_dataset_leaves_out_missing_explicitly_and_keeps_every_frame(tmp_path):
     import json
     (tmp_path / "f").mkdir()
     write_feature_clip(str(tmp_path / "f"), "a", T=30)
@@ -74,17 +74,19 @@ def test_dataset_skips_missing_and_strides(tmp_path):
     (tmp_path / "f" / "x.partial.npz").write_bytes(b"")
     man = tmp_path / "m.jsonl"
     man.write_text("".join(json.dumps({"id": i, "text": "hi", "num_frames": 30}) + "\n" for i in ["a", "b", "missing", "x"]))
-    ds = SignFeatureDataset(str(man), str(tmp_path / "f"), frame_stride=2, max_frames=12)
+    ds = SignFeatureDataset(str(man), str(tmp_path / "f"), excluded_path=str(tmp_path / "excluded.txt"))
     assert [it["id"] for it in ds.items] == ["a", "b"]
+    assert (tmp_path / "excluded.txt").read_text() == "missing\tno feature file\nx\tno feature file\n"
+    assert [ds.num_frames(0), ds.num_frames(1)] == [30, 20]          # from the feature files, not the manifest
     batch = collate([ds[0], ds[1]], ds.stream_names)
-    assert batch["streams"]["left"].shape == (2, 12, 384) and batch["lengths"].tolist() == [12, 10]
+    assert batch["streams"]["left"].shape == (2, 30, 384) and batch["lengths"].tolist() == [30, 20]
     with pytest.raises(ValueError):
         SignFeatureDataset(str(man), str(tmp_path / "f"), body_source="smplx")
 
 
 def feature_model(kind="qwen2", fusion="block_diagonal", use_lora=False):
     cfg = SignLLMConfig(llm_name="tiny", fusion=fusion, input_type="features", body_source="body_posture",
-                        enc_dim=32, enc_layers=0, dropout=0.0, max_frames=64, prompt="ASL:",
+                        enc_dim=32, enc_layers=1, enc_heads=2, enc_ffn=64, dropout=0.0, prompt="ASL:",
                         use_lora=use_lora, lora_r=8, lora_alpha=16)
     torch.manual_seed(0)
     return SignLLM(cfg, llm=tiny_llm(kind), tokenizer=CharTokenizer()).eval()
@@ -93,7 +95,6 @@ def feature_model(kind="qwen2", fusion="block_diagonal", use_lora=False):
 @pytest.mark.parametrize("kind", ["qwen2", "qwen3", "llama"])
 def test_option_a_separability_with_feature_streams(kind):
     model = feature_model(kind)
-    assert not any(n.startswith("encoders.") and "layers" in n for n, _ in model.named_parameters())
     b1 = make_batch(model)
     b2 = {**b1, "streams": {**b1["streams"], "mouth": torch.randn_like(b1["streams"]["mouth"])}}
     with torch.no_grad():
@@ -133,8 +134,8 @@ def test_make_dataset_from_train_args(tmp_path):
     write_feature_clip(str(tmp_path / "f"), "a")
     man = tmp_path / "m.jsonl"
     man.write_text(json.dumps({"id": "a", "text": "hi", "num_frames": 30}) + "\n")
-    ds = make_dataset({"input_type": "features", "feat_root": str(tmp_path / "f"), "frame_stride": 2,
-                       "max_frames": 64, "body_source": "body_posture"}, str(man))
+    ds = make_dataset({"input_type": "features", "feat_root": str(tmp_path / "f"),
+                       "body_source": "body_posture"}, str(man))
     assert isinstance(ds, F) and len(ds) == 1
 
 

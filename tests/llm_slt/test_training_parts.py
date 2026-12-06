@@ -1,0 +1,171 @@
+"""Tests for the agreed training setup (2026-12-05): RoPE stream encoders, dynamic batching,
+Hugging Face generate() with our stream prefix, our own decoding loop, the training script."""
+import json
+import os
+import sys
+
+import numpy as np
+import pytest
+import torch
+
+sys.path.insert(0, os.path.dirname(__file__))
+from test_features import write_feature_clip  # noqa: E402
+from test_llm_slt import CharTokenizer, make_batch, tiny_llm  # noqa: E402
+
+from llm_slt.data import DynamicBatchSampler  # noqa: E402
+from llm_slt.encoders import StreamEncoder, apply_rope, rope_cos_sin  # noqa: E402
+from llm_slt.model import SignLLM, SignLLMConfig  # noqa: E402
+
+
+# ------------------------------------------------------------------ encoder
+def test_default_encoder_size():
+    enc = StreamEncoder(384)
+    n = sum(p.numel() for p in enc.parameters())
+    assert len(enc.layers) == 6 and enc.layers[0].attn.h == 8 and enc.head_dim == 128
+    assert 45e6 < n < 55e6                                  # ~50M per stream, as agreed
+
+
+def test_rope_scores_depend_only_on_relative_position():
+    torch.manual_seed(0)
+    q, k = torch.randn(1, 1, 1, 16), torch.randn(1, 1, 1, 16)
+    cos, sin = rope_cos_sin(40, 16, "cpu", torch.float32)
+
+    def score(i, j):
+        return (apply_rope(q, cos[i:i + 1], sin[i:i + 1]) * apply_rope(k, cos[j:j + 1], sin[j:j + 1])).sum()
+    assert torch.allclose(score(3, 1), score(30, 28), atol=1e-5)
+    assert not torch.allclose(score(3, 1), score(3, 2), atol=1e-3)
+
+
+def test_encoder_padding_and_causal():
+    torch.manual_seed(0)
+    enc = StreamEncoder(10, d_model=32, n_layers=2, n_heads=4, ffn_dim=64, dropout=0.0).eval()
+    x = torch.randn(1, 7, 10)
+    out = enc(x, torch.zeros(1, 7, dtype=torch.bool))
+    xp = torch.cat([x, torch.randn(1, 5, 10)], 1)                 # extra padding frames
+    outp = enc(xp, torch.arange(12)[None] >= 7)
+    assert torch.allclose(out, outp[:, :7], atol=1e-5) and outp[:, 7:].abs().sum() == 0
+    cenc = StreamEncoder(10, d_model=32, n_layers=2, n_heads=4, ffn_dim=64, dropout=0.0, causal=True).eval()
+    x2 = x.clone(); x2[:, 5:] = torch.randn(1, 2, 10)             # change only the future of frame 4
+    m = torch.zeros(1, 7, dtype=torch.bool)
+    assert torch.allclose(cenc(x, m)[:, :5], cenc(x2, m)[:, :5], atol=1e-5)
+    assert not torch.allclose(enc(x, m)[:, :5], enc(x2, m)[:, :5], atol=1e-3)   # bidirectional sees it
+
+
+# ------------------------------------------------------------------ dynamic batching
+def test_dynamic_batches_cover_everything_within_budget():
+    rng = np.random.default_rng(0)
+    sizes = rng.integers(10, 400, 500).tolist() + [1000]
+    s = DynamicBatchSampler(sizes, max_tokens=1000, seed=3)
+    seen = sorted(i for b in s for i in b)
+    assert seen == list(range(len(sizes)))
+    assert all(len(b) * max(sizes[i] for i in b) <= 1000 for b in s)
+    assert s.too_large == []
+    first = [list(b) for b in s]
+    s.set_epoch(1)
+    assert [list(b) for b in s] != first                          # reshuffled each epoch
+    assert DynamicBatchSampler(sizes, max_tokens=999).too_large == [500]   # reported, never dropped
+
+
+# ------------------------------------------------------------------ decoding
+def model_for(kind, fusion="block_diagonal", stream_attn="bidirectional", bos=False, seed=0):
+    cfg = SignLLMConfig(llm_name="tiny", fusion=fusion, stream_attn=stream_attn, input_type="features",
+                        enc_dim=32, enc_layers=1, enc_heads=2, enc_ffn=64, dropout=0.0, prompt="ASL:", use_lora=False)
+    torch.manual_seed(seed)
+    llm = tiny_llm(kind)
+    llm.generation_config.eos_token_id = 2
+    llm.generation_config.pad_token_id = 2
+    return SignLLM(cfg, llm=llm, tokenizer=CharTokenizer(bos)).eval()
+
+
+@pytest.mark.parametrize("kind,bos", [("qwen3", False), ("llama", True)])
+@pytest.mark.parametrize("fusion,attn", [("block_diagonal", "bidirectional"), ("full", "bidirectional"),
+                                         ("block_diagonal", "causal")])
+@pytest.mark.parametrize("beams", [1, 4])
+def test_hf_generate_equals_our_loop(kind, bos, fusion, attn, beams):
+    """Hugging Face generate() (from our stream prefix) and our own loop give the same tokens."""
+    diffs = 0
+    for seed in range(4):
+        model = model_for(kind, fusion, attn, bos, seed)
+        batch = make_batch(model, lengths=(9, 5, 7), seed=seed)
+        hf = model.generate(batch, num_beams=beams, max_new_tokens=12, return_ids=True)
+        own = model.generate_own(batch, num_beams=beams, max_new_tokens=12, return_ids=True)
+        diffs += hf != own
+    assert diffs == 0
+
+
+def test_hf_generate_uses_frame_positions():
+    """generate() must continue the text at our positions (after the last frame), not at the cache length."""
+    model = model_for("qwen3")
+    batch = make_batch(model, lengths=(9, 5))
+    seen = []
+    h = model.llm.model.register_forward_pre_hook(lambda m, a, kw: seen.append(kw.get("position_ids")), with_kwargs=True)
+    try:
+        model.generate(batch, num_beams=1, max_new_tokens=3)
+    finally:
+        h.remove()
+    P = len(model.prompt_ids)
+    first_gen = [p for p in seen if p is not None and p.shape[-1] == 1][0]
+    assert first_gen[:, 0].tolist() == [9 + P - 1, 5 + P - 1]      # last prompt token, after each clip's frames
+
+
+def test_full_finetune_switch():
+    cfg = SignLLMConfig(llm_name="tiny", input_type="features", enc_dim=32, enc_layers=1, enc_heads=2, enc_ffn=64,
+                        prompt="ASL:", full_finetune=True)
+    model = SignLLM(cfg, llm=tiny_llm("qwen3"), tokenizer=CharTokenizer(False))
+    assert all(p.requires_grad for p in model.llm.parameters())
+    assert not any("lora" in n for n, _ in model.named_parameters())
+
+
+# ------------------------------------------------------------------ training script
+def _setup(tmp_path, monkeypatch, n=6):
+    import llm_slt.model as M
+    feat = tmp_path / "feat"
+    feat.mkdir()
+    rows = []
+    for i in range(n):
+        write_feature_clip(str(feat), f"c{i}", T=8 + 3 * i, seed=i)
+        rows.append({"id": f"c{i}", "text": "hello there", "num_frames": 999})
+    rows.append({"id": "missing", "text": "x", "num_frames": 5})
+    for split in ("train", "valid"):
+        (tmp_path / f"{split}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+    def fake_load(cfg):
+        llm = tiny_llm("qwen3")
+        llm.generation_config.eos_token_id = 2
+        llm.generation_config.max_new_tokens = 6
+        return llm, CharTokenizer(False)
+    monkeypatch.setattr(M, "load_llm", fake_load)
+    return ["--train-manifest", str(tmp_path / "train.jsonl"), "--valid-manifest", str(tmp_path / "valid.jsonl"),
+            "--input-type", "features", "--feat-root", str(feat), "--enc-dim", "32", "--enc-layers", "1",
+            "--enc-heads", "2", "--enc-ffn", "64", "--torch-dtype", "float32", "--num-workers", "0",
+            "--prompt", "ASL:", "--warmup-steps", "2", "--save-dir", str(tmp_path / "run")]
+
+
+def test_train_end_to_end(tmp_path, monkeypatch, capsys):
+    from llm_slt.train import main
+    args = _setup(tmp_path, monkeypatch)
+    main(args + ["--max-tokens", "400", "--epochs", "1", "--eval-max-samples", "3", "--progress-seconds", "0"])
+    run = tmp_path / "run"
+    assert (run / "checkpoint_best.pt").exists() and (run / "config.json").exists()
+    assert (run / "excluded_train.txt").read_text() == "missing\tno feature file\n"
+    out = capsys.readouterr().out
+    assert "[train] epoch 1/1" in out and "tokens/s" in out and "[validation epoch0]" in out
+    cfg = json.loads((run / "config.json").read_text())
+    assert cfg["enc_layers"] == 1 and "max_frames" not in cfg
+
+
+def test_train_stops_if_a_clip_does_not_fit(tmp_path, monkeypatch):
+    from llm_slt.train import main
+    args = _setup(tmp_path, monkeypatch)
+    with pytest.raises(SystemExit, match="larger than --max-tokens"):
+        main(args + ["--max-tokens", "60"])
+    assert (tmp_path / "run" / "too_large_for_max_tokens.txt").exists()
+
+
+def test_timing_run(tmp_path, monkeypatch, capsys):
+    from llm_slt.train import main
+    args = _setup(tmp_path, monkeypatch)
+    main(args + ["--max-tokens", "400", "--timing-run", "3"])
+    out = capsys.readouterr().out
+    assert "[timing] batch 1/" in out and "tokens/s" in out and "nothing saved" in out
+    assert not (tmp_path / "run" / "checkpoint_best.pt").exists()

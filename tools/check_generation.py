@@ -9,6 +9,10 @@ Test 2 - our cached step-by-step decoding vs one full forward pass with our mask
     Option A / Option C and bidirectional / causal attention within a stream.
     The scores (logits) of every generated position must match.
 
+Test 3 - Hugging Face generate() from our stream prefix (what evaluation uses) vs our own
+    loop, on random sign streams with untrained encoders, greedy and beam 5.
+    The generated token ids must be identical (a rare exact tie in scores may break differently).
+
 Runs in float32 so small numeric differences don't hide real bugs.
 
     conda activate signllm
@@ -148,6 +152,31 @@ def test_cache_vs_full(llm, tok, device, n_tokens, lengths):
     return n_fail
 
 
+@torch.no_grad()
+def test_signllm_generate(llm, tok, device, lengths, max_new_tokens, beams):
+    print("\n=== Test 3: generate() from our stream prefix vs our own loop ===", flush=True)
+    n_fail, n = 0, 0
+    for k, fusion in enumerate(["block_diagonal", "full"], 1):
+        torch.manual_seed(k)
+        cfg = SignLLMConfig(llm_name=getattr(llm.config, "_name_or_path", "llm"), fusion=fusion,
+                            input_type="features", torch_dtype="float32", use_lora=False)
+        model = SignLLM(cfg, llm=llm, tokenizer=tok).to(device).eval()
+        B, T = len(lengths), max(lengths)
+        lens = torch.tensor(lengths, device=device)
+        pad = torch.arange(T, device=device)[None] >= lens[:, None]
+        batch = {"streams": {s.name: torch.randn(B, T, s.dim, device=device).masked_fill(pad[..., None], 0)
+                             for s in model.specs}, "lengths": lens, "pad_mask": pad}
+        for K in [1, beams]:
+            t0 = time.time()
+            hf = model.generate(batch, num_beams=K, max_new_tokens=max_new_tokens, return_ids=True)
+            own = model.generate_own(batch, num_beams=K, max_new_tokens=max_new_tokens, return_ids=True)
+            same = sum(a == b for a, b in zip(hf, own))
+            n += len(hf); n_fail += len(hf) - same
+            print(f"[{fusion}] {'greedy' if K == 1 else f'beam {K}'}: {same}/{len(hf)} identical "
+                  f"({time.time() - t0:.1f}s)", flush=True)
+    return n_fail, n
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--llm", default="Qwen/Qwen3-1.7B-Base")
@@ -170,9 +199,11 @@ def main(argv=None):
 
     f1 = test_hf_generate(llm, tok, device, args.max_new_tokens, args.beams)
     f2 = test_cache_vs_full(llm, tok, device, args.n_tokens, args.lengths)
+    f3, n3 = test_signllm_generate(llm, tok, device, args.lengths, args.max_new_tokens, args.beams)
     print(f"\nTest 1: {2 * len(PROMPTS) - f1}/{2 * len(PROMPTS)} identical to Hugging Face generate()")
     print(f"Test 2: {4 - f2}/4 mask settings match")
-    sys.exit(1 if f1 or f2 else 0)
+    print(f"Test 3: {n3 - f3}/{n3} clips identical (generate() from our prefix vs our loop)")
+    sys.exit(1 if f1 or f2 or f3 else 0)
 
 
 if __name__ == "__main__":

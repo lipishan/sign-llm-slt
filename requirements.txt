@@ -1,6 +1,6 @@
-torch>=2.3
-transformers>=4.51
-peft>=0.13
+torch==2.15.0
+transformers==5.23.0  # pinned: generate() rules must not change
+peft==0.21.3
 sacrebleu>=2.4
 scipy
 numpy

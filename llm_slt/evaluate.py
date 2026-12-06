@@ -20,13 +20,16 @@ from typing import List, Optional
 import torch
 from torch.utils.data import DataLoader, Subset
 
-from .data import BucketBatchSampler, collate
+from .data import DynamicBatchSampler, collate
 
 
 def score(hyps: List[str], refs: List[str]) -> dict:
+    """sacreBLEU BLEU-4 (13a tokenizer, case-sensitive: as SHuBERT) and chrF, with their signatures."""
     import sacrebleu
-    return {"bleu": round(sacrebleu.corpus_bleu(hyps, [refs]).score, 2),
-            "chrf": round(sacrebleu.corpus_chrf(hyps, [refs]).score, 2)}
+    bleu, chrf = sacrebleu.metrics.BLEU(), sacrebleu.metrics.CHRF()
+    b, c = bleu.corpus_score(hyps, [refs]), chrf.corpus_score(hyps, [refs])
+    return {"bleu": round(b.score, 2), "chrf": round(c.score, 2),
+            "bleu_signature": str(bleu.get_signature()), "chrf_signature": str(chrf.get_signature())}
 
 
 def ablate(batch: dict, stream: Optional[str], mode: str, generator: torch.Generator) -> dict:
@@ -50,24 +53,38 @@ def ablate(batch: dict, stream: Optional[str], mode: str, generator: torch.Gener
 
 
 @torch.no_grad()
-def translate(model, dataset, device, batch_size=16, num_beams=1, max_new_tokens=64,
-              max_samples=0, ablate_stream=None, ablation="zero", seed=0):
-    """Returns hypotheses, references and ids in manifest order."""
+def translate(model, dataset, device, max_tokens=16384, num_beams=1, max_new_tokens=None,
+              max_samples=0, ablate_stream=None, ablation="zero", seed=0, decoder="hf",
+              progress_seconds=30, label="translate"):
+    """Returns hypotheses, references and ids in manifest order. decoder="hf": Hugging Face
+    generate() (default); "own": our decoding loop (same rules). Batches by token budget;
+    beam search uses max_tokens / num_beams."""
+    import time
     from .train import to_device
     n = min(len(dataset), max_samples) if max_samples else len(dataset)
     indices = list(range(n))
-    sampler = BucketBatchSampler([dataset.num_frames(i) for i in indices], batch_size, shuffle=False)
+    S = len(model.stream_names)
+    sizes = [S * dataset.num_frames(i) for i in indices]
+    budget = max(max(sizes), max_tokens // max(1, num_beams))      # a clip always fits alone
+    sampler = DynamicBatchSampler(sizes, budget, shuffle=False)
     dl = DataLoader(Subset(dataset, indices), batch_sampler=sampler,
                     collate_fn=partial(collate, stream_names=model.stream_names))
     g = torch.Generator().manual_seed(seed)
     out = {}
     autocast = torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda")
-    for batch in dl:
+    gen = model.generate if decoder == "hf" else model.generate_own
+    t0 = t_print = time.time()
+    for k, batch in enumerate(dl, 1):
         batch = ablate(batch, ablate_stream, ablation, g)
         with autocast:
-            hyps = model.generate(to_device(batch, device), num_beams=num_beams, max_new_tokens=max_new_tokens)
+            hyps = gen(to_device(batch, device), num_beams=num_beams, max_new_tokens=max_new_tokens)
         for i, h, r in zip(batch["ids"], hyps, batch["texts"]):
             out[i] = (h, r)
+        if time.time() - t_print >= progress_seconds or k == len(sampler):
+            t_print = time.time()
+            el = t_print - t0
+            print(f"[{label}] {len(out)}/{n} clips ({k}/{len(sampler)} batches), "
+                  f"~{el / k * (len(sampler) - k) / 60:.1f} min left", flush=True)
     ids = [dataset.items[i]["id"] for i in indices]
     return [out[i][0] for i in ids], [out[i][1] for i in ids], ids
 
@@ -82,8 +99,10 @@ def main(argv=None):
     p.add_argument("--face-root", default=None, help="default: the --face-root used in training")
     p.add_argument("--smplx-root", default=None, help="default: the --smplx-root used in training")
     p.add_argument("--beam", type=int, default=5)
-    p.add_argument("--batch-size", type=int, default=8)
-    p.add_argument("--max-new-tokens", type=int, default=64)
+    p.add_argument("--max-tokens", type=int, default=16384, help="token budget per batch (divided by --beam)")
+    p.add_argument("--max-new-tokens", type=int, default=None, help="default: the LLM's own generation setting")
+    p.add_argument("--decoder", choices=["hf", "own"], default="hf",
+                   help="hf: Hugging Face generate() (default); own: our decoding loop (same rules)")
     p.add_argument("--ablate-stream", default=None)
     p.add_argument("--ablation", choices=["zero", "resample"], default="zero")
     p.add_argument("--out", required=True, help="output prefix: writes <out>.hyp.txt and <out>.metrics.json")
@@ -97,12 +116,15 @@ def main(argv=None):
     model.load_trainable_state_dict(torch.load(os.path.join(args.ckpt_dir, args.checkpoint), map_location="cpu"))
     model.to(device).eval()
     from .train import make_dataset
-    ds = make_dataset({**targs, "feat_root": args.feat_root, "max_frames": cfg.max_frames,
+    os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+    ds = make_dataset({**targs, "feat_root": args.feat_root,
                        "face_root": args.face_root or targs.get("face_root"),
-                       "smplx_root": args.smplx_root or targs.get("smplx_root")}, args.manifest)
-    hyps, refs, ids = translate(model, ds, device, args.batch_size, args.beam, args.max_new_tokens,
-                                ablate_stream=args.ablate_stream, ablation=args.ablation)
-    metrics = {**score(hyps, refs), "beam": args.beam, "ablate_stream": args.ablate_stream,
+                       "smplx_root": args.smplx_root or targs.get("smplx_root")}, args.manifest,
+                      excluded_path=args.out + ".excluded.txt")
+    hyps, refs, ids = translate(model, ds, device, max_tokens=args.max_tokens, num_beams=args.beam,
+                                max_new_tokens=args.max_new_tokens, ablate_stream=args.ablate_stream,
+                                ablation=args.ablation, decoder=args.decoder)
+    metrics = {**score(hyps, refs), "beam": args.beam, "decoder": args.decoder, "ablate_stream": args.ablate_stream,
                "ablation": args.ablation if args.ablate_stream else None, "n": len(hyps)}
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     with open(args.out + ".hyp.txt", "w") as f:
