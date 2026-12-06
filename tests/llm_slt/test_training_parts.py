@@ -120,7 +120,7 @@ def test_full_finetune_switch():
 def _setup(tmp_path, monkeypatch, n=6):
     import llm_slt.model as M
     feat = tmp_path / "feat"
-    feat.mkdir()
+    feat.mkdir(parents=True)
     rows = []
     for i in range(n):
         write_feature_clip(str(feat), f"c{i}", T=8 + 3 * i, seed=i)
@@ -179,3 +179,31 @@ def test_merge_repeated_captions():
     out = merge_rows(rows)
     assert out == [{"id": "a", "text": "one. two.", "num_frames": 5}, {"id": "b", "text": "hi", "num_frames": 3},
                    {"id": "c", "text": "x"}]
+
+
+@pytest.mark.parametrize("stop_at,workers", [(1, 0), (3, 0), (4, 0), (2, 2)])
+def test_resume_gives_the_same_weights(tmp_path, monkeypatch, stop_at, workers, capsys):
+    """A run stopped mid-epoch (or at an epoch end) and resumed ends with exactly the same weights
+    as a run that never stopped (dropout on, so the random state matters too)."""
+    from llm_slt.train import main
+    common = ["--max-tokens", "200", "--epochs", "2", "--eval-max-samples", "2", "--dropout", "0.1",
+              "--save-every-steps", "1"]
+    a = _setup(tmp_path / "a", monkeypatch)
+    main(a + common)
+    n_batches = int(capsys.readouterr().out.split(" batches with --max-tokens")[0].rsplit(" ", 1)[1])
+    assert n_batches >= 3                                   # so stop_at 1 and 2 are mid-epoch
+    b = _setup(tmp_path / "b", monkeypatch)
+    main(b + common + ["--stop-after-steps", str(stop_at)])
+    assert (tmp_path / "b" / "run" / "checkpoint_resume.pt").exists()
+    main(b + common + ["--resume", "--num-workers", str(workers)])
+    wa = torch.load(tmp_path / "a" / "run" / "checkpoint_last.pt")
+    wb = torch.load(tmp_path / "b" / "run" / "checkpoint_last.pt")
+    assert wa.keys() == wb.keys() and all(torch.equal(wa[k], wb[k]) for k in wa)
+
+
+def test_resume_refuses_different_settings(tmp_path, monkeypatch):
+    from llm_slt.train import main
+    b = _setup(tmp_path, monkeypatch)
+    main(b + ["--max-tokens", "200", "--epochs", "1", "--eval-max-samples", "2", "--stop-after-steps", "1"])
+    with pytest.raises(SystemExit, match="max_tokens"):
+        main(b + ["--max-tokens", "300", "--epochs", "1", "--eval-max-samples", "2", "--resume"])

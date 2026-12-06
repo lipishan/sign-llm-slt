@@ -3,6 +3,7 @@
 #   Timing run first (largest batches, no saving):
 #     STAGE=1 SAVE_DIR=checkpoints/llm/timing MAX_TOKENS=16384 TIMING_RUN=10 bash run_scripts/llm/train_features.sh
 #   Stage 1 (YouTube-ASL captions):  STAGE=1 MAX_TOKENS=... SAVE_DIR=checkpoints/llm/qwen3_A_s1 bash run_scripts/llm/train_features.sh
+#   Continue a stopped run (same settings, same SAVE_DIR; also on another machine): add RESUME=1
 #   Stage 2 (OpenASL, from stage 1): STAGE=2 MAX_TOKENS=... INIT_FROM=checkpoints/llm/qwen3_A_s1/checkpoint_best.pt \
 #                                    SAVE_DIR=checkpoints/llm/qwen3_A_s2 bash run_scripts/llm/train_features.sh
 # Options: FUSION=block_diagonal (Option A) | full (Option C); STREAM_ATTN=bidirectional | causal;
@@ -20,6 +21,7 @@ INIT_ARGS=${INIT_FROM:+--init-from ${INIT_FROM}}
 GC_ARGS=${GRAD_CKPT:+--gradient-checkpointing}
 FT_ARGS=${FULL_FT:+--full-finetune}
 TIMING_ARGS=${TIMING_RUN:+--timing-run ${TIMING_RUN}}
+RESUME_ARGS=${RESUME:+--resume}
 if [ "${STAGE}" = 1 ]; then
     DATA=${DATA:-data/llm/ytasl_final_merged};   FEAT_ROOT=${FEAT_ROOT:-/mnt/pub2/features/SL/ytasl}
 else
@@ -38,5 +40,6 @@ CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0} python -m llm_slt.train \
     --lr 3e-4 --lora-lr 2e-4 --lora-r 16 --lora-alpha 32 \
     --label-smoothing ${LABEL_SMOOTHING:-0.1} \
     --eval-beam 1 --eval-max-samples 1000 \
-    ${GC_ARGS} ${FT_ARGS} ${INIT_ARGS} ${TIMING_ARGS} \
+    --save-every-steps ${SAVE_EVERY:-2000} \
+    ${GC_ARGS} ${FT_ARGS} ${INIT_ARGS} ${TIMING_ARGS} ${RESUME_ARGS} \
     --save-dir ${SAVE_DIR} 2>&1 | tee -a ${SAVE_DIR}.log

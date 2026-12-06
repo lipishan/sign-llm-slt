@@ -207,6 +207,7 @@ class DynamicBatchSampler(Sampler[List[int]]):
         self.sizes, self.max_tokens, self.shuffle, self.seed = list(sizes), max_tokens, shuffle, seed
         self.max_sentences = max_sentences
         self.too_large = [i for i, n in enumerate(self.sizes) if n > max_tokens]
+        self.start = 0                                    # first batch to yield (for resuming mid-epoch)
         self.set_epoch(0)
 
     def _make(self, epoch: int) -> List[List[int]]:
@@ -237,7 +238,7 @@ class DynamicBatchSampler(Sampler[List[int]]):
         self.batches = self._make(epoch)
 
     def __iter__(self):
-        return iter(self.batches)
+        return iter(self.batches[self.start:])
 
     def __len__(self) -> int:
-        return len(self.batches)
+        return len(self.batches) - self.start

@@ -73,6 +73,12 @@ def parse_args(argv=None):
     o.add_argument("--seed", type=int, default=1)
     e = p.add_argument_group("evaluation and saving")
     e.add_argument("--save-dir", required=True)
+    e.add_argument("--resume", action="store_true",
+                   help="continue the run in --save-dir exactly where its last full checkpoint stopped (weights, "
+                        "optimizer, learning-rate schedule, position in the epoch, random state)")
+    e.add_argument("--save-every-steps", type=int, default=2000,
+                   help="save a full checkpoint for --resume every this many optimizer steps (and at each epoch end)")
+    e.add_argument("--stop-after-steps", type=int, default=0, help="stop after this many steps (testing resume)")
     e.add_argument("--init-from", default=None,
                    help="trainable weights to start from (e.g. stage 1 checkpoint_best.pt); same model settings needed")
     e.add_argument("--eval-every", type=int, default=0, help="steps between evaluations (0 = once per epoch)")
@@ -114,7 +120,9 @@ def main(argv=None):
                         enc_ffn=args.enc_ffn, dropout=args.dropout, prompt=args.prompt,
                         lora_r=args.lora_r, lora_alpha=args.lora_alpha, full_finetune=args.full_finetune,
                         torch_dtype=args.torch_dtype)
-    if not args.timing_run:
+    if args.resume:
+        check_resume_args(args)
+    elif not args.timing_run:
         cfg.save(os.path.join(args.save_dir, "config.json"))
         with open(os.path.join(args.save_dir, "train_args.json"), "w") as f:
             json.dump(vars(args), f, indent=2)
@@ -168,6 +176,23 @@ def main(argv=None):
 
     log = open(os.path.join(args.save_dir, "train_log.jsonl"), "a")
     best_bleu, step, t0 = -1.0, 0, time.time()
+    start_epoch, start_batch, rng_state = 0, 0, None
+    resume_path = os.path.join(args.save_dir, "checkpoint_resume.pt")
+    if args.resume:
+        st = torch.load(resume_path, map_location="cpu", weights_only=False)
+        model.load_trainable_state_dict(st["model"])
+        opt.load_state_dict(st["opt"]); sched.load_state_dict(st["sched"])
+        step, best_bleu, start_epoch, start_batch, rng_state = (st["step"], st["best_bleu"], st["epoch"],
+                                                                st["batch_in_epoch"], st["rng"])
+        print(f"resumed from {resume_path}: epoch {start_epoch + 1}, batch {start_batch}, step {step}, "
+              f"best valid BLEU so far {best_bleu:.2f}", flush=True)
+
+    def save_resume(epoch, batch_in_epoch):
+        state = {"model": model.trainable_state_dict(), "opt": opt.state_dict(), "sched": sched.state_dict(),
+                 "step": step, "best_bleu": best_bleu, "epoch": epoch, "batch_in_epoch": batch_in_epoch,
+                 "rng": get_rng_state(), "args": vars(args)}
+        torch.save(state, resume_path + ".tmp")
+        os.replace(resume_path + ".tmp", resume_path)          # never a half-written checkpoint
 
     def evaluate_and_save(tag):
         nonlocal best_bleu
@@ -188,10 +213,16 @@ def main(argv=None):
                 f.write("\n".join(hyps) + "\n")
 
     model.train()
-    for epoch in range(args.epochs):
+    for epoch in range(start_epoch, args.epochs):
         sampler.set_epoch(epoch)
-        n_batches, ep_tokens, t_ep, t_print = len(sampler), 0, time.time(), time.time()
-        for i, batch in enumerate(train_dl):
+        first = start_batch if epoch == start_epoch else 0
+        sampler.start = first                                   # skip the batches done before the resume
+        n_batches, ep_tokens, t_ep, t_print = len(sampler.batches), 0, time.time(), time.time()
+        it = iter(train_dl)
+        if rng_state is not None:                               # after the loader is set up, as in the first run
+            set_rng_state(rng_state)
+            rng_state = None
+        for i, batch in enumerate(it, start=first):
             batch = to_device(batch, device)
             with autocast:
                 out = model(batch, label_smoothing=args.label_smoothing)
@@ -207,15 +238,22 @@ def main(argv=None):
                     log.write(json.dumps(rec) + "\n"); log.flush()
                 if args.eval_every and step % args.eval_every == 0:
                     evaluate_and_save(f"step{step}")
+                if args.save_every_steps and step % args.save_every_steps == 0 and i + 1 < n_batches:
+                    save_resume(epoch, i + 1)
+                if args.stop_after_steps and step >= args.stop_after_steps:
+                    save_resume(epoch, i + 1)
+                    print(f"stopped after {step} steps (--stop-after-steps); continue with --resume", flush=True)
+                    return
             if time.time() - t_print >= args.progress_seconds or i + 1 == n_batches:
                 t_print = time.time()
                 el = t_print - t_ep
-                left = el / (i + 1) * (n_batches - i - 1)
+                left = el / (i + 1 - first) * (n_batches - i - 1)
                 print(f"[train] epoch {epoch + 1}/{args.epochs}  batch {i + 1}/{n_batches} ({100 * (i + 1) / n_batches:.1f}%)  "
                       f"step {step}  loss {out['loss'].item():.4f}  lr {sched.get_last_lr()[0]:.2e}  "
                       f"{ep_tokens / max(el, 1e-9):.0f} tokens/s  epoch time left ~{left / 3600:.2f} h", flush=True)
         if not args.eval_every:
             evaluate_and_save(f"epoch{epoch}")
+        save_resume(epoch + 1, 0)
     print(f"best valid BLEU: {best_bleu:.2f}")
 
 
@@ -251,6 +289,32 @@ def timing_run(args, model, ds, sampler, sizes, col, opt, autocast, device, para
         print(f"[timing] {rate:.0f} tokens/s; one epoch ({sum(sizes) / 1e6:.1f}M tokens) ~{sum(sizes) / rate / 3600:.1f} h "
               f"(estimate from the largest batches)", flush=True)
     print("[timing] done; nothing saved", flush=True)
+
+
+# arguments that may differ between a run and its --resume (paths, workers, printing); all others must match
+RESUME_MAY_DIFFER = {"resume", "num_workers", "progress_seconds", "log_every", "stop_after_steps", "feat_root",
+                     "smplx_root", "face_root", "train_manifest", "valid_manifest", "save_dir", "init_from",
+                     "timing_run", "save_every_steps"}
+
+
+def check_resume_args(args):
+    with open(os.path.join(args.save_dir, "train_args.json")) as f:
+        old = json.load(f)
+    diff = {k: (old.get(k), v) for k, v in vars(args).items() if k not in RESUME_MAY_DIFFER and old.get(k) != v}
+    if diff:
+        raise SystemExit("--resume needs the same training settings as the run being continued; different: "
+                         + ", ".join(f"{k}: {a!r} -> {b!r}" for k, (a, b) in diff.items()))
+
+
+def get_rng_state():
+    return {"python": random.getstate(), "numpy": np.random.get_state(), "torch": torch.get_rng_state(),
+            "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None}
+
+
+def set_rng_state(st):
+    random.setstate(st["python"]); np.random.set_state(st["numpy"]); torch.set_rng_state(st["torch"])
+    if st["cuda"] is not None and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all(st["cuda"])
 
 
 def make_dataset(args, manifest, excluded_path=None):
