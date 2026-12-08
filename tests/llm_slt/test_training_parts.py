@@ -220,3 +220,53 @@ def test_fix_captions_rules():
     assert restore("in 0000", ["In 2019 and in 2020"])[1] == "ambiguous"     # two different spans: unchanged
     assert restore("in 2019", ["In 2019"])[1] == "not_found"                  # already restored: left alone
     assert not LETTER_RE.search("0.") and not LETTER_RE.search("???") and LETTER_RE.search("ok!")
+
+
+def test_nll_loss_is_cross_entropy_without_smoothing():
+    import torch.nn.functional as F  # noqa: F401
+    model = model_for("qwen3")
+    batch = make_batch(model)
+    with torch.no_grad():
+        a = model(batch, label_smoothing=0.1)
+        b = model(batch, label_smoothing=0.0)
+    assert torch.allclose(a["nll_loss"], b["loss"]) and torch.allclose(b["nll_loss"], b["loss"])
+    assert not torch.allclose(a["loss"], a["nll_loss"])
+
+
+def test_video_swap_never_keeps_own_video():
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "tools"))
+    from check_video_use import derangement
+    for n in (2, 3, 10, 1001):
+        d = derangement(n, seed=0)
+        assert sorted(d.tolist()) == list(range(n)) and (d != np.arange(n)).all()
+    assert (derangement(50, 1) == derangement(50, 1)).all()
+
+
+def test_check_video_use_end_to_end(tmp_path, monkeypatch, capsys):
+    from llm_slt.train import main
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "tools"))
+    import check_video_use
+    args = _setup(tmp_path, monkeypatch)
+    main(args + ["--max-tokens", "400", "--epochs", "1", "--progress-seconds", "0"])
+    log = [json.loads(l) for l in (tmp_path / "run" / "train_log.jsonl").read_text().splitlines()]
+    assert all("nll_loss" in r for r in log if "loss" in r)
+    out = tmp_path / "video_use.json"
+    check_video_use.main(["--ckpt-dir", str(tmp_path / "run"), "--checkpoint", "checkpoint_last.pt",
+                          "--manifest", str(tmp_path / "valid.jsonl"), "--feat-root", str(tmp_path / "feat"),
+                          "--max-tokens", "400", "--num-workers", "0", "--progress-seconds", "0",
+                          "--out", str(out)])
+    res = json.loads(out.read_text())
+    assert res["real"]["clips"] == res["swapped"]["clips"] == 6
+    assert res["real"]["caption_tokens"] == res["swapped"]["caption_tokens"]
+    # the swapped dataset gives each caption another clip's streams (the tiny model's losses can round equal)
+    from llm_slt.data import SignFeatureDataset
+    ds = SignFeatureDataset(str(tmp_path / "valid.jsonl"), str(tmp_path / "feat"))
+    donor = check_video_use.derangement(len(ds), 0)
+    sw = check_video_use.CaptionWithVideo(ds, donor)
+    for i in range(len(ds)):
+        assert sw[i]["id"] == ds.items[i]["id"] and sw[i]["text"] == ds.items[i]["text"]
+        for k, v in sw[i]["streams"].items():
+            assert torch.equal(v, ds[int(donor[i])]["streams"][k])
+            assert v.shape != ds[i]["streams"][k].shape            # clips have different lengths here
+    printed = capsys.readouterr().out
+    assert "[real]" in printed and "[swapped]" in printed and "min left" in printed

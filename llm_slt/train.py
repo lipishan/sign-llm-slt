@@ -83,7 +83,7 @@ def parse_args(argv=None):
                    help="trainable weights to start from (e.g. stage 1 checkpoint_best.pt); same model settings needed")
     e.add_argument("--eval-every", type=int, default=0, help="steps between evaluations (0 = once per epoch)")
     e.add_argument("--eval-beam", type=int, default=1)
-    e.add_argument("--eval-max-samples", type=int, default=1000)
+    e.add_argument("--eval-max-samples", type=int, default=0, help="0 = the whole validation set")
     e.add_argument("--eval-max-new-tokens", type=int, default=None,
                    help="default: the LLM's own generation setting (Qwen3: 2048)")
     e.add_argument("--log-every", type=int, default=50)
@@ -234,6 +234,7 @@ def main(argv=None):
                 step += 1
                 if step % args.log_every == 0:
                     rec = {"epoch": epoch, "step": step, "loss": round(out["loss"].item(), 4),
+                           "nll_loss": round(out["nll_loss"].item(), 4),
                            "lr": sched.get_last_lr()[0], "elapsed_min": round((time.time() - t0) / 60, 1)}
                     log.write(json.dumps(rec) + "\n"); log.flush()
                 if args.eval_every and step % args.eval_every == 0:
@@ -249,7 +250,7 @@ def main(argv=None):
                 el = t_print - t_ep
                 left = el / (i + 1 - first) * (n_batches - i - 1)
                 print(f"[train] epoch {epoch + 1}/{args.epochs}  batch {i + 1}/{n_batches} ({100 * (i + 1) / n_batches:.1f}%)  "
-                      f"step {step}  loss {out['loss'].item():.4f}  lr {sched.get_last_lr()[0]:.2e}  "
+                      f"step {step}  loss {out['loss'].item():.4f}  nll_loss {out['nll_loss'].item():.4f}  lr {sched.get_last_lr()[0]:.2e}  "
                       f"{ep_tokens / max(el, 1e-9):.0f} tokens/s  epoch time left ~{left / 3600:.2f} h", flush=True)
         if not args.eval_every:
             evaluate_and_save(f"epoch{epoch}")
@@ -294,7 +295,7 @@ def timing_run(args, model, ds, sampler, sizes, col, opt, autocast, device, para
 # arguments that may differ between a run and its --resume (paths, workers, printing); all others must match
 RESUME_MAY_DIFFER = {"resume", "num_workers", "progress_seconds", "log_every", "stop_after_steps", "feat_root",
                      "smplx_root", "face_root", "train_manifest", "valid_manifest", "save_dir", "init_from",
-                     "timing_run", "save_every_steps"}
+                     "timing_run", "save_every_steps", "eval_max_samples"}   # validation size: no effect on training
 
 
 def check_resume_args(args):

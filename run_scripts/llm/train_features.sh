@@ -39,7 +39,7 @@ CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0} python -m llm_slt.train \
     --epochs ${EPOCHS:-10} --warmup-steps 1000 --eval-every 0 \
     --lr 3e-4 --lora-lr 2e-4 --lora-r 16 --lora-alpha 32 \
     --label-smoothing ${LABEL_SMOOTHING:-0.1} \
-    --eval-beam 1 --eval-max-samples 1000 \
+    --eval-beam 1 --eval-max-samples 0 \
     --save-every-steps ${SAVE_EVERY:-2000} \
     ${GC_ARGS} ${FT_ARGS} ${INIT_ARGS} ${TIMING_ARGS} ${RESUME_ARGS} \
     --save-dir ${SAVE_DIR} 2>&1 | tee -a ${SAVE_DIR}.log

@@ -166,9 +166,11 @@ class SignLLM(nn.Module):
         is_target = torch.cat([torch.zeros(B, P, dtype=torch.bool, device=dev), tgt_valid], dim=1)
         shift_logits, shift_labels = logits[:, :-1], text_ids[:, 1:]
         shift_mask = is_target[:, 1:]
-        loss = F.cross_entropy(shift_logits[shift_mask], shift_labels[shift_mask],
-                               label_smoothing=label_smoothing)
-        res = {"loss": loss, "ntokens": int(shift_mask.sum())}
+        sel_logits, sel_labels = shift_logits[shift_mask], shift_labels[shift_mask]
+        loss = F.cross_entropy(sel_logits, sel_labels, label_smoothing=label_smoothing)
+        with torch.no_grad():                                # as fairseq's nll_loss: cross-entropy without smoothing
+            nll = F.cross_entropy(sel_logits, sel_labels) if label_smoothing else loss.detach()
+        res = {"loss": loss, "nll_loss": nll, "ntokens": int(shift_mask.sum())}
         if output_hidden_states:
             res["hidden_states"] = out.hidden_states
             res["layout"] = layout
