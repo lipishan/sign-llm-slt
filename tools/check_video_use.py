@@ -102,6 +102,7 @@ def main(argv=None):
     p.add_argument("--seed", type=int, default=0, help="seed of the video swap")
     p.add_argument("--num-workers", type=int, default=4)
     p.add_argument("--progress-seconds", type=float, default=30)
+    p.add_argument("--max-samples", type=int, default=0, help="first N clips only, for the short test (0 = all)")
     p.add_argument("--out", required=True, help="result JSON")
     args = p.parse_args(argv)
 
@@ -116,7 +117,10 @@ def main(argv=None):
     ds = make_dataset({**targs, "feat_root": args.feat_root,
                        "smplx_root": args.smplx_root or targs.get("smplx_root")}, args.manifest,
                       excluded_path=os.path.splitext(args.out)[0] + ".excluded.txt")
+    if args.max_samples:
+        ds.items, ds.frames = ds.items[:args.max_samples], ds.frames[:args.max_samples]
     n = len(ds)
+    print(f"{n} clips", flush=True)
     ls = targs.get("label_smoothing", 0.0)
     real = mean_losses(model, ds, np.arange(n), device, args.max_tokens, ls, args.num_workers,
                        args.progress_seconds, "real")
