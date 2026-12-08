@@ -343,3 +343,27 @@ def test_make_subset_manifest(tmp_path):
     with pytest.raises(SystemExit):
         make_subset_manifest.main(["--manifest", str(tmp_path / "m.jsonl"), "--n", "11", "--feat-root", str(a), str(b),
                                    "--out", str(tmp_path / "sub2")])
+
+
+def test_length_stats_and_token_scale(tmp_path, monkeypatch, capsys):
+    from llm_slt.evaluate import length_stats
+    st = length_stats(["a b c", "a"], ["a b", "x y z w"], [3, 6], limit=6)
+    assert st == {"hit_length_limit": 0.5, "mean_output_words": 2.0, "mean_reference_words": 3.0, "max_new_tokens": 6}
+    from llm_slt.train import main
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "tools"))
+    import check_token_scale
+    args = _setup(tmp_path, monkeypatch)
+    main(args + ["--max-tokens", "400", "--epochs", "1", "--progress-seconds", "0"])
+    val = [json.loads(l) for l in (tmp_path / "run" / "train_log.jsonl").read_text().splitlines() if '"tag"' in l][0]
+    for k in ("length_ratio", "brevity_penalty", "hit_length_limit", "mean_output_words", "max_new_tokens"):
+        assert k in val
+    assert val["max_new_tokens"] == 6
+    out = tmp_path / "scale.json"
+    check_token_scale.main(["--ckpt-dir", str(tmp_path / "run"), "--manifest", str(tmp_path / "valid.jsonl"),
+                            "--feat-root", str(tmp_path / "feat"), "--num-workers", "0", "--progress-seconds", "0",
+                            "--out", str(out)])
+    res = json.loads(out.read_text())
+    assert set(res["video_tokens"]) == {"body", "left", "right", "upper_face", "mouth"}
+    assert res["video_tokens"]["body"]["tokens"] == sum(8 + 3 * i for i in range(6))
+    assert res["llm_embeddings_whole_vocabulary"]["tokens"] == 100
+    assert "[token scale]" in capsys.readouterr().out

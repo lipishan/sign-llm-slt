@@ -20,7 +20,7 @@ import torch
 from torch.utils.data import DataLoader
 
 from .data import DynamicBatchSampler, SignFeatureDataset, SignPoseDataset, SignShubertDataset, collate
-from .evaluate import score, translate, valid_losses
+from .evaluate import length_stats, score, translate, valid_losses
 from .model import SignLLM, SignLLMConfig
 
 
@@ -212,10 +212,11 @@ def main(argv=None):
                                progress_seconds=args.progress_seconds, label=f"validation loss {tag}")
         do_bleu = last or args.eval_bleu_every <= 1 or n_valid[0] % args.eval_bleu_every == 0
         if do_bleu:
-            hyps, refs, _ = translate(model, valid_ds, device, max_tokens=args.max_tokens, num_beams=args.eval_beam,
-                                      max_new_tokens=args.eval_max_new_tokens, max_samples=args.eval_max_samples,
-                                      progress_seconds=args.progress_seconds, label=f"validation {tag}")
-            metrics = {**metrics, **score(hyps, refs)}
+            hyps, refs, _, ntok, limit = translate(
+                model, valid_ds, device, max_tokens=args.max_tokens, num_beams=args.eval_beam,
+                max_new_tokens=args.eval_max_new_tokens, max_samples=args.eval_max_samples,
+                progress_seconds=args.progress_seconds, label=f"validation {tag}", return_lengths=True)
+            metrics = {**metrics, **score(hyps, refs), **length_stats(hyps, refs, ntok, limit)}
         model.train()
         rec = {"tag": tag, "step": step, **metrics}
         print(json.dumps(rec), flush=True)

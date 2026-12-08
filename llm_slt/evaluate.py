@@ -29,6 +29,7 @@ def score(hyps: List[str], refs: List[str]) -> dict:
     bleu, chrf = sacrebleu.metrics.BLEU(), sacrebleu.metrics.CHRF()
     b, c = bleu.corpus_score(hyps, [refs]), chrf.corpus_score(hyps, [refs])
     return {"bleu": round(b.score, 2), "chrf": round(c.score, 2),
+            "length_ratio": round(b.sys_len / max(1, b.ref_len), 3), "brevity_penalty": round(b.bp, 3),
             "bleu_signature": str(bleu.get_signature()), "chrf_signature": str(chrf.get_signature())}
 
 
@@ -109,8 +110,9 @@ def ablate(batch: dict, stream: Optional[str], mode: str, generator: torch.Gener
 @torch.no_grad()
 def translate(model, dataset, device, max_tokens=16384, num_beams=1, max_new_tokens=None,
               max_samples=0, ablate_stream=None, ablation="zero", seed=0, decoder="hf",
-              progress_seconds=30, label="translate"):
-    """Returns hypotheses, references and ids in manifest order. decoder="hf": Hugging Face
+              progress_seconds=30, label="translate", return_lengths=False):
+    """Returns hypotheses, references and ids in manifest order (and, with return_lengths, the
+    number of generated tokens per clip and the length limit used). decoder="hf": Hugging Face
     generate() (default); "own": our decoding loop (same rules). Batches by token budget;
     beam search uses max_tokens / num_beams."""
     import time
@@ -131,16 +133,29 @@ def translate(model, dataset, device, max_tokens=16384, num_beams=1, max_new_tok
     for k, batch in enumerate(dl, 1):
         batch = ablate(batch, ablate_stream, ablation, g)
         with autocast:
-            hyps = gen(to_device(batch, device), num_beams=num_beams, max_new_tokens=max_new_tokens)
-        for i, h, r in zip(batch["ids"], hyps, batch["texts"]):
-            out[i] = (h, r)
+            tok = gen(to_device(batch, device), num_beams=num_beams, max_new_tokens=max_new_tokens, return_ids=True)
+        for i, t, r in zip(batch["ids"], tok, batch["texts"]):
+            out[i] = (model.tokenizer.decode(t, skip_special_tokens=True).strip(), r, len(t))
         if time.time() - t_print >= progress_seconds or k == len(sampler):
             t_print = time.time()
             el = t_print - t0
             print(f"[{label}] {len(out)}/{n} clips ({k}/{len(sampler)} batches), "
                   f"~{el / k * (len(sampler) - k) / 60:.1f} min left", flush=True)
     ids = [dataset.items[i]["id"] for i in indices]
-    return [out[i][0] for i in ids], [out[i][1] for i in ids], ids
+    hyps, refs = [out[i][0] for i in ids], [out[i][1] for i in ids]
+    if return_lengths:
+        limit = max_new_tokens if max_new_tokens is not None else model.default_max_new_tokens()
+        return hyps, refs, ids, [out[i][2] for i in ids], limit
+    return hyps, refs, ids
+
+
+def length_stats(hyps: List[str], refs: List[str], n_tokens: List[int], limit: int) -> dict:
+    """Did the model learn to stop? Share of outputs that reached the length limit without the end
+    token, and mean output / reference length in words."""
+    return {"hit_length_limit": round(sum(n >= limit for n in n_tokens) / max(1, len(n_tokens)), 4),
+            "mean_output_words": round(sum(len(h.split()) for h in hyps) / max(1, len(hyps)), 2),
+            "mean_reference_words": round(sum(len(r.split()) for r in refs) / max(1, len(refs)), 2),
+            "max_new_tokens": limit}
 
 
 def main(argv=None):
@@ -175,10 +190,10 @@ def main(argv=None):
                        "face_root": args.face_root or targs.get("face_root"),
                        "smplx_root": args.smplx_root or targs.get("smplx_root")}, args.manifest,
                       excluded_path=args.out + ".excluded.txt")
-    hyps, refs, ids = translate(model, ds, device, max_tokens=args.max_tokens, num_beams=args.beam,
-                                max_new_tokens=args.max_new_tokens, ablate_stream=args.ablate_stream,
-                                ablation=args.ablation, decoder=args.decoder)
-    metrics = {**score(hyps, refs), "beam": args.beam, "decoder": args.decoder, "ablate_stream": args.ablate_stream,
+    hyps, refs, ids, ntok, limit = translate(model, ds, device, max_tokens=args.max_tokens, num_beams=args.beam,
+                                             max_new_tokens=args.max_new_tokens, ablate_stream=args.ablate_stream,
+                                             ablation=args.ablation, decoder=args.decoder, return_lengths=True)
+    metrics = {**score(hyps, refs), **length_stats(hyps, refs, ntok, limit), "beam": args.beam, "decoder": args.decoder, "ablate_stream": args.ablate_stream,
                "ablation": args.ablation if args.ablate_stream else None, "n": len(hyps)}
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     with open(args.out + ".hyp.txt", "w") as f:
