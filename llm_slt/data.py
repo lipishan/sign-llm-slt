@@ -68,7 +68,8 @@ def npz_frames(path: str) -> int:
     return int(shape[0])
 
 
-def feature_frame_counts(ids: List[str], feat_root: str, cache_path: Optional[str] = None) -> Dict[str, int]:
+def feature_frame_counts(ids: List[str], feat_root: str, cache_path: Optional[str] = None,
+                         path_fn=None, count_fn=None) -> Dict[str, int]:
     """Frame count of every clip's feature file (the manifest's num_frames comes from CSI and can differ).
     Cached in cache_path (JSON) so it is read once; progress is printed."""
     import time
@@ -83,7 +84,7 @@ def feature_frame_counts(ids: List[str], feat_root: str, cache_path: Optional[st
         print(f"reading frame counts of {len(todo)} feature files ...", flush=True)
         t0 = last = time.time()
         for k, i in enumerate(todo, 1):
-            cache[i] = npz_frames(feature_path(feat_root, i))
+            cache[i] = (count_fn or npz_frames)((path_fn or feature_path)(feat_root, i))
             if time.time() - last > 30 or k == len(todo):
                 last = time.time()
                 rate = k / max(last - t0, 1e-9)
@@ -242,3 +243,38 @@ class DynamicBatchSampler(Sampler[List[int]]):
 
     def __len__(self) -> int:
         return len(self.batches) - self.start
+
+
+class SignShubertDataset(Dataset):
+    """SHuBERT's own output features (tools/shubert_inference.py), one stream (diagnostic baseline).
+    Clips without a file are left out explicitly, as in SignFeatureDataset."""
+
+    def __init__(self, manifest: str, feat_root: str, excluded_path: Optional[str] = None,
+                 frames_cache: Optional[str] = None):
+        from .streams import npy_shape, shubert_path
+        items = read_manifest(manifest)
+        have = {e.name[:-4] for e in os.scandir(feat_root) if e.name.endswith(".npy") and not e.name.endswith(".partial.npy")}
+        self.items = [it for it in items if it["id"] in have]
+        self.excluded = [it["id"] for it in items if it["id"] not in have]
+        print(f"{manifest}: {len(self.items)} clips with SHuBERT features, {len(self.excluded)} without "
+              f"(left out{', ids in ' + excluded_path if excluded_path and self.excluded else ''})", flush=True)
+        if excluded_path and self.excluded:
+            with open(excluded_path, "w") as f:
+                f.write("".join(f"{i}\tno SHuBERT feature file\n" for i in self.excluded))
+        self.feat_root = feat_root
+        self.stream_names = ["shubert"]
+        cache = frames_cache if frames_cache is not None else manifest + ".shubert_frames.json"
+        counts = feature_frame_counts([it["id"] for it in self.items], feat_root, cache,
+                                      path_fn=shubert_path, count_fn=lambda p: npy_shape(p)[1])
+        self.frames = [counts[it["id"]] for it in self.items]
+
+    def __len__(self) -> int:
+        return len(self.items)
+
+    def num_frames(self, i: int) -> int:
+        return self.frames[i]
+
+    def __getitem__(self, i: int) -> dict:
+        from .streams import load_shubert, shubert_path
+        item = self.items[i]
+        return {"id": item["id"], "text": item["text"], "streams": load_shubert(shubert_path(self.feat_root, item["id"]))}

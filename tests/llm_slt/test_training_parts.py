@@ -270,3 +270,72 @@ def test_check_video_use_end_to_end(tmp_path, monkeypatch, capsys):
             assert v.shape != ds[i]["streams"][k].shape            # clips have different lengths here
     printed = capsys.readouterr().out
     assert "[real]" in printed and "[swapped]" in printed and "min left" in printed
+
+
+def _write_shubert(folder, ident, T, L=3, D=768, seed=0):
+    x = np.random.default_rng(seed).standard_normal((L, T, D)).astype(np.float32)
+    np.save(os.path.join(folder, ident + ".npy"), x)
+    return x
+
+
+def test_shubert_loading_and_layer_sum(tmp_path):
+    from llm_slt.streams import load_shubert, npy_shape
+    x = _write_shubert(str(tmp_path), "a", T=5)
+    assert npy_shape(str(tmp_path / "a.npy")) == (3, 5, 768)
+    s = load_shubert(str(tmp_path / "a.npy"))["shubert"]
+    assert s.shape == (5, 3 * 768)
+    assert torch.equal(s.view(5, 3, 768)[2, 1], torch.from_numpy(x[1, 2]))   # frame 2, layer 1
+    cfg = SignLLMConfig(llm_name="tiny", input_type="shubert", shubert_layers=3, enc_layers=0, dropout=0.0,
+                        prompt="ASL:", use_lora=False)
+    model = SignLLM(cfg, llm=tiny_llm("qwen3"), tokenizer=CharTokenizer(False)).eval()
+    assert model.stream_names == ["shubert"] and model.layer_weights.requires_grad
+    batch = {"ids": ["a"], "texts": ["hi"], "streams": {"shubert": s[None]}, "lengths": torch.tensor([5]),
+             "pad_mask": torch.zeros(1, 5, dtype=torch.bool)}
+    with torch.no_grad():
+        model.layer_weights.copy_(torch.tensor([0.0, 50.0, 0.0]))            # ~all weight on layer 1
+        h = model.encode_streams(batch["streams"], batch["pad_mask"])
+        ref = model.projectors["shubert"](torch.from_numpy(x[1])[None]) + model.stream_type.weight[0]
+    assert torch.allclose(h, ref.to(h.dtype), atol=1e-4)
+
+
+def test_train_with_shubert_input_and_bleu_every(tmp_path, monkeypatch, capsys):
+    from llm_slt.train import main
+    args = _setup(tmp_path, monkeypatch)
+    sh = tmp_path / "shubert"
+    sh.mkdir()
+    for i in range(6):
+        _write_shubert(str(sh), f"c{i}", T=8 + 3 * i, seed=i)
+    args[args.index("--feat-root") + 1] = str(sh)
+    args[args.index("--input-type") + 1] = "shubert"
+    args[args.index("--enc-layers") + 1] = "0"
+    main(args + ["--shubert-layers", "3", "--max-tokens", "400", "--epochs", "3", "--eval-bleu-every", "2",
+                 "--progress-seconds", "0"])
+    recs = [json.loads(l) for l in (tmp_path / "run" / "train_log.jsonl").read_text().splitlines()]
+    val = [r for r in recs if "tag" in r]
+    assert [r["tag"] for r in val] == ["epoch0", "epoch1", "epoch2"]
+    assert all("nll_loss" in r and "perplexity" in r for r in val)
+    assert ["bleu" in r for r in val] == [False, True, True]        # every 2nd validation + the last
+    assert (tmp_path / "run" / "excluded_train.txt").read_text() == "missing\tno SHuBERT feature file\n"
+    assert "[validation loss epoch0]" in capsys.readouterr().out
+
+
+def test_make_subset_manifest(tmp_path):
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "tools"))
+    import make_subset_manifest
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.mkdir(); b.mkdir()
+    rows = [{"id": f"vid{i:08d}-x", "text": f"t{i}"} for i in range(20)]
+    (tmp_path / "m.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    for i in range(20):
+        (a / f"vid{i:08d}-x.npz").write_bytes(b"")
+        if i % 2 == 0:
+            (b / f"vid{i:08d}-x.npy").write_bytes(b"")
+    make_subset_manifest.main(["--manifest", str(tmp_path / "m.jsonl"), "--n", "5", "--feat-root", str(a), str(b),
+                               "--out", str(tmp_path / "sub")])
+    tr = (tmp_path / "sub" / "train.jsonl").read_text()
+    assert tr == (tmp_path / "sub" / "valid.jsonl").read_text()
+    ids = [json.loads(l)["id"] for l in tr.splitlines()]
+    assert len(ids) == 5 and all(int(i[3:11]) % 2 == 0 for i in ids)
+    with pytest.raises(SystemExit):
+        make_subset_manifest.main(["--manifest", str(tmp_path / "m.jsonl"), "--n", "11", "--feat-root", str(a), str(b),
+                                   "--out", str(tmp_path / "sub2")])

@@ -218,3 +218,35 @@ def load_features(feat_file: str, body_source: str = "body_posture", smplx_file:
         raise ValueError(f"unknown body_source={body_source}")
     out["body"] = torch.from_numpy(np.ascontiguousarray(body, dtype=np.float32))
     return {k: out[k] for k in ["body", *FEATURE_KEYS]}
+
+
+# ---------------------------------------------------------------- SHuBERT outputs (diagnostic baseline)
+# Files written by tools/shubert_inference.py: <root>/<id>.npy, (layers, T, 768) float32/16, all layers.
+# One input stream; the model takes a learned weighted sum over the layers, as SHuBERT does for translation
+# ("a learned weighted sum of features from all SHuBERT layers", Gueuwou et al., Sec. 4.2).
+SHUBERT_DIM = 768
+
+
+def shubert_stream_specs() -> List[StreamSpec]:
+    return [StreamSpec("shubert", SHUBERT_DIM)]
+
+
+def shubert_path(root: str, ident: str) -> str:
+    return os.path.join(root, ident + ".npy")
+
+
+def npy_shape(path: str) -> tuple:
+    """Shape of a .npy file from its header (no data loaded)."""
+    with open(path, "rb") as f:
+        version = np.lib.format.read_magic(f)
+        read = np.lib.format.read_array_header_1_0 if version == (1, 0) else np.lib.format.read_array_header_2_0
+        shape, _, _ = read(f)
+    return tuple(shape)
+
+
+def load_shubert(path: str) -> Dict[str, torch.Tensor]:
+    """One clip -> {"shubert": FloatTensor (T, layers * 768)}: frames first, layers flattened per frame,
+    so the usual padding code applies; the model unflattens them."""
+    x = np.load(path).astype(np.float32)               # (L, T, D)
+    L, T, D = x.shape
+    return {"shubert": torch.from_numpy(np.ascontiguousarray(x.transpose(1, 0, 2).reshape(T, L * D)))}

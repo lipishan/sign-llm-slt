@@ -15,7 +15,7 @@ from torch import nn
 from .encoders import Projector, StreamEncoder
 from .masks import (build_allowed, build_layout, key_valid_mask, position_ids,
                     to_additive)
-from .streams import feature_stream_specs, stream_specs
+from .streams import feature_stream_specs, shubert_stream_specs, stream_specs
 
 
 @dataclass
@@ -25,9 +25,11 @@ class SignLLMConfig:
     stream_attn: str = "bidirectional"      # attention among a stream's own frames
     split_face: bool = True
     input_type: str = "pose"                # "pose" (SMPL-X + landmarks) | "features" (frozen DINO streams)
+                                            # | "shubert" (SHuBERT's output, all layers; diagnostic baseline)
+    shubert_layers: int = 12                # input_type="shubert": layers in the files (learned weighted sum)
     body_source: str = "body_posture"       # with input_type="features": "body_posture" | "smplx"
     enc_dim: int = 1024                     # per-stream encoders (agreed 2026-12-05): 6 x 1024, 8 heads,
-    enc_layers: int = 6                     # FFN 2048, pre-norm, dropout 0.1, GELU, RoPE
+    enc_layers: int = 6                     # FFN 2048, pre-norm, dropout 0.1, GELU, RoPE; 0 = no encoder
     enc_heads: int = 8
     enc_ffn: int = 2048
     dropout: float = 0.1
@@ -61,6 +63,13 @@ def load_llm(cfg: SignLLMConfig):
     return llm, tok
 
 
+class PassThrough(nn.Module):
+    """Stand-in for a stream encoder when enc_layers = 0."""
+
+    def forward(self, x, pad_mask=None, return_layers=False):
+        return x
+
+
 class SignLLM(nn.Module):
     def __init__(self, cfg: SignLLMConfig, llm=None, tokenizer=None):
         super().__init__()
@@ -77,13 +86,23 @@ class SignLLM(nn.Module):
                 target_modules=cfg.lora_targets, task_type="CAUSAL_LM"))
         self.llm = llm
         H = self.llm.get_input_embeddings().weight.shape[1]
-        self.specs = (feature_stream_specs(cfg.body_source) if cfg.input_type == "features"
-                      else stream_specs(cfg.split_face))
+        if cfg.input_type == "features":
+            self.specs = feature_stream_specs(cfg.body_source)
+        elif cfg.input_type == "shubert":
+            self.specs = shubert_stream_specs()
+            # SHuBERT for translation: learned weighted sum of all layers (softmax weights, as HuBERT / SUPERB)
+            self.layer_weights = nn.Parameter(torch.zeros(cfg.shubert_layers))
+        else:
+            self.specs = stream_specs(cfg.split_face)
         self.stream_names = [s.name for s in self.specs]
-        self.encoders = nn.ModuleDict({
-            s.name: StreamEncoder(s.dim, cfg.enc_dim, cfg.enc_layers, cfg.enc_heads, cfg.enc_ffn,
-                                  cfg.dropout, causal=cfg.stream_attn == "causal") for s in self.specs})
-        self.projectors = nn.ModuleDict({s.name: Projector(cfg.enc_dim, H) for s in self.specs})
+        if cfg.enc_layers > 0:
+            self.encoders = nn.ModuleDict({
+                s.name: StreamEncoder(s.dim, cfg.enc_dim, cfg.enc_layers, cfg.enc_heads, cfg.enc_ffn,
+                                      cfg.dropout, causal=cfg.stream_attn == "causal") for s in self.specs})
+        else:                                   # no temporal encoder: input -> projector directly
+            self.encoders = nn.ModuleDict({s.name: PassThrough() for s in self.specs})
+        enc_out = (lambda s: cfg.enc_dim) if cfg.enc_layers > 0 else (lambda s: s.dim)
+        self.projectors = nn.ModuleDict({s.name: Projector(enc_out(s), H) for s in self.specs})
         self.stream_type = nn.Embedding(len(self.specs), H)
         nn.init.normal_(self.stream_type.weight, std=0.02)
 
@@ -112,6 +131,12 @@ class SignLLM(nn.Module):
     def encode_streams(self, streams: Dict[str, torch.Tensor], pad_mask: torch.Tensor) -> torch.Tensor:
         """-> (B, S*T, H): stream tokens concatenated stream by stream."""
         out = []
+        if self.cfg.input_type == "shubert":
+            x = streams["shubert"]
+            B, T, _ = x.shape
+            x = x.view(B, T, self.cfg.shubert_layers, -1)
+            w = torch.softmax(self.layer_weights.float(), 0).to(x.dtype)
+            streams = {"shubert": torch.einsum("btld,l->btd", x, w)}
         for s, name in enumerate(self.stream_names):
             h = self.encoders[name](streams[name], pad_mask)
             h = self.projectors[name](h) + self.stream_type.weight[s]

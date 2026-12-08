@@ -19,8 +19,8 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
-from .data import DynamicBatchSampler, SignFeatureDataset, SignPoseDataset, collate
-from .evaluate import score, translate
+from .data import DynamicBatchSampler, SignFeatureDataset, SignPoseDataset, SignShubertDataset, collate
+from .evaluate import score, translate, valid_losses
 from .model import SignLLM, SignLLMConfig
 
 
@@ -30,8 +30,9 @@ def parse_args(argv=None):
     d.add_argument("--train-manifest", required=True)
     d.add_argument("--valid-manifest", required=True)
     d.add_argument("--feat-root", required=True, help="pose .npz folder, or extract_features.py output with --input-type features")
-    d.add_argument("--input-type", choices=["pose", "features"], default="pose",
-                   help="pose: SMPL-X + landmarks; features: frozen DINO streams from tools/extract_features.py")
+    d.add_argument("--input-type", choices=["pose", "features", "shubert"], default="pose",
+                   help="pose: SMPL-X + landmarks; features: frozen DINO streams from tools/extract_features.py; "
+                        "shubert: SHuBERT's output features from tools/shubert_inference.py (diagnostic baseline)")
     d.add_argument("--body-source", choices=["body_posture", "smplx"], default="body_posture",
                    help="body stream with --input-type features: SHuBERT body_posture (in the feature files) or SMPL-X")
     d.add_argument("--smplx-root", default=None, help="SMPL-X .npz folder for --body-source smplx")
@@ -46,7 +47,8 @@ def parse_args(argv=None):
     m.add_argument("--fusion", choices=["block_diagonal", "full"], default="block_diagonal")
     m.add_argument("--stream-attn", choices=["bidirectional", "causal"], default="bidirectional")
     m.add_argument("--enc-dim", type=int, default=1024)
-    m.add_argument("--enc-layers", type=int, default=6)
+    m.add_argument("--enc-layers", type=int, default=6, help="0 = no temporal encoder (input -> projector)")
+    m.add_argument("--shubert-layers", type=int, default=12, help="--input-type shubert: layers in the files")
     m.add_argument("--enc-heads", type=int, default=8)
     m.add_argument("--enc-ffn", type=int, default=2048)
     m.add_argument("--dropout", type=float, default=0.1)
@@ -83,6 +85,8 @@ def parse_args(argv=None):
                    help="trainable weights to start from (e.g. stage 1 checkpoint_best.pt); same model settings needed")
     e.add_argument("--eval-every", type=int, default=0, help="steps between evaluations (0 = once per epoch)")
     e.add_argument("--eval-beam", type=int, default=1)
+    e.add_argument("--eval-bleu-every", type=int, default=1,
+                   help="BLEU (generation) at every Nth validation and the last; validation loss is computed every time")
     e.add_argument("--eval-max-samples", type=int, default=0, help="0 = the whole validation set")
     e.add_argument("--eval-max-new-tokens", type=int, default=None,
                    help="default: the LLM's own generation setting (Qwen3: 2048)")
@@ -116,6 +120,7 @@ def main(argv=None):
 
     cfg = SignLLMConfig(llm_name=args.llm, fusion=args.fusion, stream_attn=args.stream_attn,
                         split_face=args.split_face, input_type=args.input_type, body_source=args.body_source,
+                        shubert_layers=args.shubert_layers,
                         enc_dim=args.enc_dim, enc_layers=args.enc_layers, enc_heads=args.enc_heads,
                         enc_ffn=args.enc_ffn, dropout=args.dropout, prompt=args.prompt,
                         lora_r=args.lora_r, lora_alpha=args.lora_alpha, full_finetune=args.full_finetune,
@@ -194,19 +199,27 @@ def main(argv=None):
         torch.save(state, resume_path + ".tmp")
         os.replace(resume_path + ".tmp", resume_path)          # never a half-written checkpoint
 
-    def evaluate_and_save(tag):
+    n_valid = [0]
+
+    def evaluate_and_save(tag, last=False):
         nonlocal best_bleu
         model.eval()
-        hyps, refs, _ = translate(model, valid_ds, device, max_tokens=args.max_tokens, num_beams=args.eval_beam,
-                                  max_new_tokens=args.eval_max_new_tokens, max_samples=args.eval_max_samples,
-                                  progress_seconds=args.progress_seconds, label=f"validation {tag}")
-        metrics = score(hyps, refs)
+        n_valid[0] += 1
+        n = min(len(valid_ds), args.eval_max_samples) if args.eval_max_samples else len(valid_ds)
+        metrics = valid_losses(model, valid_ds, np.arange(n), device, args.max_tokens, args.label_smoothing,
+                               progress_seconds=args.progress_seconds, label=f"validation loss {tag}")
+        do_bleu = last or args.eval_bleu_every <= 1 or n_valid[0] % args.eval_bleu_every == 0
+        if do_bleu:
+            hyps, refs, _ = translate(model, valid_ds, device, max_tokens=args.max_tokens, num_beams=args.eval_beam,
+                                      max_new_tokens=args.eval_max_new_tokens, max_samples=args.eval_max_samples,
+                                      progress_seconds=args.progress_seconds, label=f"validation {tag}")
+            metrics = {**metrics, **score(hyps, refs)}
         model.train()
         rec = {"tag": tag, "step": step, **metrics}
         print(json.dumps(rec), flush=True)
         log.write(json.dumps(rec) + "\n"); log.flush()
         torch.save(model.trainable_state_dict(), os.path.join(args.save_dir, "checkpoint_last.pt"))
-        if metrics["bleu"] > best_bleu:
+        if do_bleu and metrics["bleu"] > best_bleu:
             best_bleu = metrics["bleu"]
             torch.save(model.trainable_state_dict(), os.path.join(args.save_dir, "checkpoint_best.pt"))
             with open(os.path.join(args.save_dir, "valid_best_hyps.txt"), "w") as f:
@@ -253,7 +266,7 @@ def main(argv=None):
                       f"step {step}  loss {out['loss'].item():.4f}  nll_loss {out['nll_loss'].item():.4f}  lr {sched.get_last_lr()[0]:.2e}  "
                       f"{ep_tokens / max(el, 1e-9):.0f} tokens/s  epoch time left ~{left / 3600:.2f} h", flush=True)
         if not args.eval_every:
-            evaluate_and_save(f"epoch{epoch}")
+            evaluate_and_save(f"epoch{epoch}", last=epoch + 1 == args.epochs)
         save_resume(epoch + 1, 0)
     print(f"best valid BLEU: {best_bleu:.2f}")
 
@@ -295,7 +308,7 @@ def timing_run(args, model, ds, sampler, sizes, col, opt, autocast, device, para
 # arguments that may differ between a run and its --resume (paths, workers, printing); all others must match
 RESUME_MAY_DIFFER = {"resume", "num_workers", "progress_seconds", "log_every", "stop_after_steps", "feat_root",
                      "smplx_root", "face_root", "train_manifest", "valid_manifest", "save_dir", "init_from",
-                     "timing_run", "save_every_steps", "eval_max_samples"}   # validation size: no effect on training
+                     "timing_run", "save_every_steps", "eval_max_samples", "eval_bleu_every"}   # validation size: no effect on training
 
 
 def check_resume_args(args):
@@ -321,6 +334,8 @@ def set_rng_state(st):
 def make_dataset(args, manifest, excluded_path=None):
     """Dataset for --input-type pose or features (also used by evaluate.py with train_args)."""
     get = (lambda k, d=None: args.get(k, d)) if isinstance(args, dict) else (lambda k, d=None: getattr(args, k, d))
+    if get("input_type", "pose") == "shubert":
+        return SignShubertDataset(manifest, get("feat_root"), excluded_path=excluded_path)
     if get("input_type", "pose") == "features":
         return SignFeatureDataset(manifest, get("feat_root"), body_source=get("body_source", "body_posture"),
                                   smplx_root=get("smplx_root"), excluded_path=excluded_path)

@@ -18,7 +18,7 @@ from functools import partial
 from typing import List, Optional
 
 import torch
-from torch.utils.data import DataLoader, Subset
+from torch.utils.data import DataLoader, Dataset, Subset
 
 from .data import DynamicBatchSampler, collate
 
@@ -30,6 +30,60 @@ def score(hyps: List[str], refs: List[str]) -> dict:
     b, c = bleu.corpus_score(hyps, [refs]), chrf.corpus_score(hyps, [refs])
     return {"bleu": round(b.score, 2), "chrf": round(c.score, 2),
             "bleu_signature": str(bleu.get_signature()), "chrf_signature": str(chrf.get_signature())}
+
+
+class _CaptionWithVideo(Dataset):
+    """Clip i's id and caption with clip donor[i]'s streams (donor[i] = i: the real pairing)."""
+
+    def __init__(self, ds, donor):
+        self.ds, self.donor = ds, donor
+
+    def __len__(self):
+        return len(self.donor)
+
+    def __getitem__(self, i):
+        it = self.ds.items[i]
+        return {"id": it["id"], "text": it["text"], "streams": self.ds[int(self.donor[i])]["streams"]}
+
+
+@torch.no_grad()
+def valid_losses(model, ds, donor, device, max_tokens, label_smoothing, num_workers=0,
+                 progress_seconds=30.0, label="validation loss"):
+    """Teacher-forced loss per caption token over clips 0..len(donor)-1, each caption with the streams of
+    clip donor[i] (np.arange(n) = real videos). Returns nll_loss (no smoothing, as fairseq), loss (with
+    the training label smoothing) and perplexity."""
+    import math
+    import time
+    from .train import to_device
+    was_training = model.training
+    model.eval()
+    S = len(model.stream_names)
+    sizes = [S * ds.num_frames(int(d)) for d in donor]
+    sampler = DynamicBatchSampler(sizes, max(max(sizes), max_tokens), shuffle=False)
+    dl = DataLoader(_CaptionWithVideo(ds, donor), batch_sampler=sampler, num_workers=num_workers,
+                    collate_fn=partial(collate, stream_names=model.stream_names))
+    autocast = torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda")
+    tot_loss = tot_nll = 0.0
+    tot_tok = n_clips = 0
+    t0 = t_print = time.time()
+    for k, batch in enumerate(dl, 1):
+        with autocast:
+            out = model(to_device(batch, device), label_smoothing=label_smoothing)
+        n = out["ntokens"]
+        tot_loss += out["loss"].item() * n
+        tot_nll += out["nll_loss"].item() * n
+        tot_tok += n
+        n_clips += len(batch["ids"])
+        if time.time() - t_print >= progress_seconds or k == len(sampler):
+            t_print = time.time()
+            el = t_print - t0
+            print(f"[{label}] {n_clips}/{len(donor)} clips ({k}/{len(sampler)} batches)  "
+                  f"nll_loss so far {tot_nll / tot_tok:.4f}  ~{el / k * (len(sampler) - k) / 60:.1f} min left",
+                  flush=True)
+    model.train(was_training)
+    nll = tot_nll / tot_tok
+    return {"nll_loss": round(nll, 4), "loss": round(tot_loss / tot_tok, 4), "perplexity": round(math.exp(nll), 2),
+            "clips": n_clips, "caption_tokens": tot_tok}
 
 
 def ablate(batch: dict, stream: Optional[str], mode: str, generator: torch.Generator) -> dict:
