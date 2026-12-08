@@ -308,7 +308,7 @@ def test_train_with_shubert_input_and_bleu_every(tmp_path, monkeypatch, capsys):
     args[args.index("--feat-root") + 1] = str(sh)
     args[args.index("--input-type") + 1] = "shubert"
     args[args.index("--enc-layers") + 1] = "0"
-    main(args + ["--shubert-layers", "3", "--max-tokens", "400", "--epochs", "3", "--eval-bleu-every", "2",
+    main(args + ["--shubert-layers", "3", "--projector", "linear", "--max-tokens", "400", "--epochs", "3", "--eval-bleu-every", "2",
                  "--progress-seconds", "0"])
     recs = [json.loads(l) for l in (tmp_path / "run" / "train_log.jsonl").read_text().splitlines()]
     val = [r for r in recs if "tag" in r]
@@ -317,6 +317,10 @@ def test_train_with_shubert_input_and_bleu_every(tmp_path, monkeypatch, capsys):
     assert ["bleu" in r for r in val] == [False, True, True]        # every 2nd validation + the last
     assert (tmp_path / "run" / "excluded_train.txt").read_text() == "missing\tno SHuBERT feature file\n"
     assert "[validation loss epoch0]" in capsys.readouterr().out
+    assert json.loads((tmp_path / "run" / "config.json").read_text())["projector"] == "linear"
+    sd = torch.load(tmp_path / "run" / "checkpoint_last.pt")
+    assert [k for k in sd if k.startswith("projectors.")] == ["projectors.shubert.net.weight",
+                                                               "projectors.shubert.net.bias"]
 
 
 def test_make_subset_manifest(tmp_path):

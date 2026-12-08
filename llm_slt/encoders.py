@@ -90,11 +90,17 @@ class StreamEncoder(nn.Module):
 
 
 class Projector(nn.Module):
-    """Two-layer MLP projector (as in LLaVA-1.5) from encoder width to LLM hidden size."""
+    """Encoder width -> LLM hidden size. "mlp": two-layer MLP (as in LLaVA-1.5), the main model;
+    "linear": one linear layer (as SHuBERT into ByT5), for the SHuBERT-feature baseline."""
 
-    def __init__(self, d_in: int, d_llm: int):
+    def __init__(self, d_in: int, d_llm: int, kind: str = "mlp"):
         super().__init__()
-        self.net = nn.Sequential(nn.Linear(d_in, d_llm), nn.GELU(), nn.Linear(d_llm, d_llm))
+        if kind == "mlp":
+            self.net = nn.Sequential(nn.Linear(d_in, d_llm), nn.GELU(), nn.Linear(d_llm, d_llm))
+        elif kind == "linear":
+            self.net = nn.Linear(d_in, d_llm)
+        else:
+            raise ValueError(f"projector must be 'mlp' or 'linear', not {kind!r}")
 
     def forward(self, h: torch.Tensor) -> torch.Tensor:
         return self.net(h)

@@ -48,6 +48,8 @@ def parse_args(argv=None):
     m.add_argument("--stream-attn", choices=["bidirectional", "causal"], default="bidirectional")
     m.add_argument("--enc-dim", type=int, default=1024)
     m.add_argument("--enc-layers", type=int, default=6, help="0 = no temporal encoder (input -> projector)")
+    m.add_argument("--projector", choices=["mlp", "linear"], default="mlp",
+                   help="mlp: two-layer MLP (main model); linear: one linear layer, as SHuBERT (SHuBERT baseline)")
     m.add_argument("--shubert-layers", type=int, default=12, help="--input-type shubert: layers in the files")
     m.add_argument("--enc-heads", type=int, default=8)
     m.add_argument("--enc-ffn", type=int, default=2048)
@@ -120,7 +122,7 @@ def main(argv=None):
 
     cfg = SignLLMConfig(llm_name=args.llm, fusion=args.fusion, stream_attn=args.stream_attn,
                         split_face=args.split_face, input_type=args.input_type, body_source=args.body_source,
-                        shubert_layers=args.shubert_layers,
+                        shubert_layers=args.shubert_layers, projector=args.projector,
                         enc_dim=args.enc_dim, enc_layers=args.enc_layers, enc_heads=args.enc_heads,
                         enc_ffn=args.enc_ffn, dropout=args.dropout, prompt=args.prompt,
                         lora_r=args.lora_r, lora_alpha=args.lora_alpha, full_finetune=args.full_finetune,

@@ -9,7 +9,7 @@
 # Options: FUSION=block_diagonal (Option A) | full (Option C); STREAM_ATTN=bidirectional | causal;
 #          LLM=...; GRAD_CKPT=1 (gradient checkpointing); FULL_FT=1 (full fine-tuning ablation);
 #          LABEL_SMOOTHING=0.1 (ablation: 0, 0.2)
-# Diagnostics: INPUT_TYPE=shubert FEAT_ROOT=<SHuBERT output folder> ENC_LAYERS=0 (SHuBERT-feature baseline);
+# Diagnostics: INPUT_TYPE=shubert FEAT_ROOT=<SHuBERT output folder> ENC_LAYERS=0 PROJECTOR=linear (SHuBERT-feature baseline);
 #          DATA=<subset folder from tools/make_subset_manifest.py> (overfitting check);
 #          WARMUP (default 1000), EVAL_BLEU_EVERY (BLEU at every Nth validation; default 1)
 set -x -e -u -o pipefail
@@ -37,7 +37,7 @@ CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0} python -m llm_slt.train \
     --valid-manifest ${DATA}/valid.jsonl \
     --input-type ${INPUT_TYPE:-features} --feat-root ${FEAT_ROOT} --body-source body_posture \
     --llm ${LLM} --fusion ${FUSION} --stream-attn ${STREAM_ATTN} \
-    --enc-dim 1024 --enc-layers ${ENC_LAYERS:-6} --enc-heads 8 --enc-ffn 2048 --dropout 0.1 \
+    --enc-dim 1024 --enc-layers ${ENC_LAYERS:-6} --enc-heads 8 --enc-ffn 2048 --dropout 0.1 --projector ${PROJECTOR:-mlp} \
     --max-tokens ${MAX_TOKENS} --grad-accum ${GRAD_ACCUM:-1} \
     --epochs ${EPOCHS:-10} --warmup-steps ${WARMUP:-1000} --eval-every 0 \
     --lr 3e-4 --lora-lr 2e-4 --lora-r 16 --lora-alpha 32 \

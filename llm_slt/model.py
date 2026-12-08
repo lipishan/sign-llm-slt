@@ -33,6 +33,7 @@ class SignLLMConfig:
     enc_heads: int = 8
     enc_ffn: int = 2048
     dropout: float = 0.1
+    projector: str = "mlp"                  # "mlp" (main) | "linear" (as SHuBERT, for the SHuBERT baseline)
     prompt: str = "Translate the American Sign Language video into English:"
     lora_r: int = 16
     lora_alpha: int = 32
@@ -102,7 +103,7 @@ class SignLLM(nn.Module):
         else:                                   # no temporal encoder: input -> projector directly
             self.encoders = nn.ModuleDict({s.name: PassThrough() for s in self.specs})
         enc_out = (lambda s: cfg.enc_dim) if cfg.enc_layers > 0 else (lambda s: s.dim)
-        self.projectors = nn.ModuleDict({s.name: Projector(enc_out(s), H) for s in self.specs})
+        self.projectors = nn.ModuleDict({s.name: Projector(enc_out(s), H, cfg.projector) for s in self.specs})
         self.stream_type = nn.Embedding(len(self.specs), H)
         nn.init.normal_(self.stream_type.weight, std=0.02)
 
