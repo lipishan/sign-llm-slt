@@ -159,3 +159,62 @@ def load_pose(path: str, split_face: bool = False, face_norm: str = "none",
 
 def pose_path(feat_root: str, ident: str) -> str:
     return os.path.join(feat_root, ident + ".npz")
+
+
+# ---------------------------------------------------------------- frozen DINO feature streams
+# Files written by tools/extract_features.py: <feat_root>/<id>.npz with left_hand, right_hand,
+# upper_face, mouth (T, 384) from SHuBERT's frozen DINOv2 models, body_posture (T, 14),
+# frame_index (T,) and num_frames_total.
+DINO_DIM = 384
+BODY_DIMS = {"smplx": 66, "body_posture": 14}
+FEATURE_KEYS = {"left": "left_hand", "right": "right_hand", "upper_face": "upper_face", "mouth": "mouth"}
+
+
+def feature_stream_specs(body_source: str = "body_posture") -> List[StreamSpec]:
+    """body (SMPL-X 66 or SHuBERT body_posture 14) + four 384-d DINO streams."""
+    if body_source not in BODY_DIMS:
+        raise ValueError(f"body_source must be one of {list(BODY_DIMS)}")
+    return [StreamSpec("body", BODY_DIMS[body_source])] + [StreamSpec(n, DINO_DIM) for n in FEATURE_KEYS]
+
+
+def load_smplx_body(path: str, smooth: bool = True) -> np.ndarray:
+    """(T, 66) root + body pose from an SMPL-X .npz (OSX / OpenASL key names), smoothed as in CSI."""
+    pose = np.load(path, allow_pickle=True)
+    root = _get(pose, "root_pose", "global_orient")
+    T = root.shape[0]
+    body = np.concatenate([_frames(root, T), _frames(_get(pose, "body_pose"), T)], axis=-1).astype(np.float32)
+    return smooth_sequence(body) if smooth else body
+
+
+def align_to_frames(x: np.ndarray, frame_index: np.ndarray, num_frames_total: int) -> np.ndarray:
+    """Pick rows of x (one per frame of some extraction of the same clip) at the times of the
+    feature frames. Equal frame counts -> the same frames; different counts (e.g. another
+    frame rate) -> the row at the same relative time in the clip."""
+    n = len(x)
+    if n == num_frames_total:
+        idx = np.asarray(frame_index)
+    else:
+        idx = np.rint(np.asarray(frame_index) * (n - 1) / max(1, num_frames_total - 1)).astype(int)
+    return x[np.clip(idx, 0, n - 1)]
+
+
+def feature_path(feat_root: str, ident: str) -> str:
+    return os.path.join(feat_root, ident + ".npz")
+
+
+def load_features(feat_file: str, body_source: str = "body_posture", smplx_file: str | None = None,
+                  smooth_body: bool = True) -> Dict[str, torch.Tensor]:
+    """One clip -> {body, left, right, upper_face, mouth: FloatTensor (T, D)}."""
+    z = np.load(feat_file)
+    out = {name: torch.from_numpy(z[key].astype(np.float32)) for name, key in FEATURE_KEYS.items()}
+    if body_source == "body_posture":
+        body = z["body_posture"].astype(np.float32)
+        body[body <= -9000] = 0.0                       # SHuBERT's -9999 = no pose detected yet
+    elif body_source == "smplx":
+        if smplx_file is None:
+            raise ValueError("body_source='smplx' needs smplx_file")
+        body = align_to_frames(load_smplx_body(smplx_file, smooth_body), z["frame_index"], int(z["num_frames_total"]))
+    else:
+        raise ValueError(f"unknown body_source={body_source}")
+    out["body"] = torch.from_numpy(np.ascontiguousarray(body, dtype=np.float32))
+    return {k: out[k] for k in ["body", *FEATURE_KEYS]}
