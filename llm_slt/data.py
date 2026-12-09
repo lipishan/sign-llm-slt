@@ -106,7 +106,7 @@ class SignFeatureDataset(Dataset):
 
     def __init__(self, manifest: str, feat_root: str, body_source: str = "body_posture",
                  smplx_root: Optional[str] = None, excluded_path: Optional[str] = None,
-                 frames_cache: Optional[str] = None):
+                 frames_cache: Optional[str] = None, shubert_face: Optional[str] = None):
         items = read_manifest(manifest)
         have = _npz_ids(feat_root)
         if body_source == "smplx":
@@ -121,7 +121,12 @@ class SignFeatureDataset(Dataset):
             with open(excluded_path, "w") as f:
                 f.write("".join(f"{i}\tno feature file\n" for i in self.excluded))
         self.feat_root, self.body_source, self.smplx_root = feat_root, body_source, smplx_root
-        self.stream_names = [s.name for s in feature_stream_specs(body_source)]
+        self.shubert_face = shubert_face            # set: inputs for per-stream SHuBERT (option (a))
+        if shubert_face:
+            from .streams import shubert_per_stream_specs
+            self.stream_names = [s.name for s in shubert_per_stream_specs(shubert_face)]
+        else:
+            self.stream_names = [s.name for s in feature_stream_specs(body_source)]
         cache = frames_cache if frames_cache is not None else manifest + ".feature_frames.json"
         counts = feature_frame_counts([it["id"] for it in self.items], feat_root, cache)
         self.frames = [counts[it["id"]] for it in self.items]
@@ -134,8 +139,12 @@ class SignFeatureDataset(Dataset):
 
     def __getitem__(self, i: int) -> dict:
         item = self.items[i]
-        smplx = pose_path(self.smplx_root, item["id"]) if self.body_source == "smplx" else None
-        streams = load_features(feature_path(self.feat_root, item["id"]), self.body_source, smplx)
+        if self.shubert_face:
+            from .streams import load_shubert_stream_inputs
+            streams = load_shubert_stream_inputs(feature_path(self.feat_root, item["id"]), self.shubert_face)
+        else:
+            smplx = pose_path(self.smplx_root, item["id"]) if self.body_source == "smplx" else None
+            streams = load_features(feature_path(self.feat_root, item["id"]), self.body_source, smplx)
         return {"id": item["id"], "text": item["text"], "streams": streams}
 
 

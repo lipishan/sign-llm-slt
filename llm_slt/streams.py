@@ -250,3 +250,29 @@ def load_shubert(path: str) -> Dict[str, torch.Tensor]:
     x = np.load(path).astype(np.float32)               # (L, T, D)
     L, T, D = x.shape
     return {"shubert": torch.from_numpy(np.ascontiguousarray(x.transpose(1, 0, 2).reshape(T, L * D)))}
+
+
+# ---------------------------------------------------------------- per-stream SHuBERT (option (a), 2026-12-09)
+# Each stream goes through SHuBERT's pretrained transformer alone, with the other three SHuBERT slots
+# hidden by SHuBERT's own placeholder vector (llm_slt/shubert_model.py). Stream name -> (SHuBERT slot,
+# key in our .npz). "split": upper face and mouth crops each in the face slot (our 5 streams);
+# "full": SHuBERT's full-face features (4 streams). Inputs are passed exactly as SHuBERT's inference
+# gets them (body_posture unchanged, including its -9999 values).
+SHUBERT_STREAM_SLOTS = {
+    "split": {"body": ("body_posture", "body_posture"), "left": ("left_hand", "left_hand"),
+              "right": ("right_hand", "right_hand"), "upper_face": ("face", "upper_face"),
+              "mouth": ("face", "mouth")},
+    "full": {"body": ("body_posture", "body_posture"), "left": ("left_hand", "left_hand"),
+             "right": ("right_hand", "right_hand"), "face": ("face", "face")},
+}
+
+
+def shubert_per_stream_specs(face_mode: str = "split") -> List[StreamSpec]:
+    return [StreamSpec(name, SHUBERT_DIM) for name in SHUBERT_STREAM_SLOTS[face_mode]]
+
+
+def load_shubert_stream_inputs(feat_file: str, face_mode: str = "split") -> Dict[str, torch.Tensor]:
+    """One clip -> {stream: FloatTensor (T, input dim of its SHuBERT slot)}, values unchanged."""
+    z = np.load(feat_file)
+    return {name: torch.from_numpy(np.ascontiguousarray(z[key], dtype=np.float32))
+            for name, (_, key) in SHUBERT_STREAM_SLOTS[face_mode].items()}

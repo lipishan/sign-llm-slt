@@ -30,9 +30,11 @@ def parse_args(argv=None):
     d.add_argument("--train-manifest", required=True)
     d.add_argument("--valid-manifest", required=True)
     d.add_argument("--feat-root", required=True, help="pose .npz folder, or extract_features.py output with --input-type features")
-    d.add_argument("--input-type", choices=["pose", "features", "shubert"], default="pose",
+    d.add_argument("--input-type", choices=["pose", "features", "shubert", "shubert_streams"], default="pose",
                    help="pose: SMPL-X + landmarks; features: frozen DINO streams from tools/extract_features.py; "
-                        "shubert: SHuBERT's output features from tools/shubert_inference.py (diagnostic baseline)")
+                        "shubert: SHuBERT's output features from tools/shubert_inference.py (diagnostic baseline); "
+                        "shubert_streams: our feature files through SHuBERT's pretrained transformer, one stream "
+                        "at a time (the others hidden by its placeholder), frozen")
     d.add_argument("--body-source", choices=["body_posture", "smplx"], default="body_posture",
                    help="body stream with --input-type features: SHuBERT body_posture (in the feature files) or SMPL-X")
     d.add_argument("--smplx-root", default=None, help="SMPL-X .npz folder for --body-source smplx")
@@ -52,6 +54,11 @@ def parse_args(argv=None):
                    help="mlp: two-layer MLP (main model); linear: one linear layer, as SHuBERT (SHuBERT baseline)")
     m.add_argument("--projector-norm", action="store_true",
                    help="RMSNorm on the projector output, scale starting at the LLM's mean word-embedding norm")
+    m.add_argument("--shubert-weights", default="",
+                   help="--input-type shubert_streams: weights from tools/convert_shubert_weights.py")
+    m.add_argument("--shubert-face", choices=["split", "full"], default="split",
+                   help="shubert_streams: split = upper face and mouth each in SHuBERT's face slot (5 streams); "
+                        "full = SHuBERT's full-face features (4 streams)")
     m.add_argument("--shubert-layers", type=int, default=12, help="--input-type shubert: layers in the files")
     m.add_argument("--enc-heads", type=int, default=8)
     m.add_argument("--enc-ffn", type=int, default=2048)
@@ -129,6 +136,7 @@ def main(argv=None):
                         split_face=args.split_face, input_type=args.input_type, body_source=args.body_source,
                         shubert_layers=args.shubert_layers, projector=args.projector,
                         projector_norm=args.projector_norm,
+                        shubert_weights=args.shubert_weights, shubert_face=args.shubert_face,
                         enc_dim=args.enc_dim, enc_layers=args.enc_layers, enc_heads=args.enc_heads,
                         enc_ffn=args.enc_ffn, dropout=args.dropout, prompt=args.prompt,
                         lora_r=args.lora_r, lora_alpha=args.lora_alpha, full_finetune=args.full_finetune,
@@ -346,6 +354,9 @@ def make_dataset(args, manifest, excluded_path=None):
     get = (lambda k, d=None: args.get(k, d)) if isinstance(args, dict) else (lambda k, d=None: getattr(args, k, d))
     if get("input_type", "pose") == "shubert":
         return SignShubertDataset(manifest, get("feat_root"), excluded_path=excluded_path)
+    if get("input_type", "pose") == "shubert_streams":
+        return SignFeatureDataset(manifest, get("feat_root"), excluded_path=excluded_path,
+                                  shubert_face=get("shubert_face", "split"))
     if get("input_type", "pose") == "features":
         return SignFeatureDataset(manifest, get("feat_root"), body_source=get("body_source", "body_posture"),
                                   smplx_root=get("smplx_root"), excluded_path=excluded_path)
