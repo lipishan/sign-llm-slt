@@ -8,6 +8,7 @@
 #                                    SAVE_DIR=checkpoints/llm/qwen3_A_s2 bash run_scripts/llm/train_features.sh
 # Options: FUSION=block_diagonal (Option A) | full (Option C); STREAM_ATTN=bidirectional | causal;
 #          LLM=...; GRAD_CKPT=1 (gradient checkpointing); FULL_FT=1 (full fine-tuning ablation);
+#          PROJ_NORM=1 (RMSNorm on projector output at word-embedding scale);
 #          ALIGN=1 (alignment stage: LLM frozen, no LoRA; then a LoRA run with INIT_FROM=<its checkpoint_last.pt>);
 #          LABEL_SMOOTHING=0.1 (ablation: 0, 0.2)
 # Diagnostics: INPUT_TYPE=shubert FEAT_ROOT=<SHuBERT output folder> ENC_LAYERS=0 PROJECTOR=linear (SHuBERT-feature baseline);
@@ -25,6 +26,7 @@ INIT_ARGS=${INIT_FROM:+--init-from ${INIT_FROM}}
 GC_ARGS=${GRAD_CKPT:+--gradient-checkpointing}
 FT_ARGS=${FULL_FT:+--full-finetune}
 ALIGN_ARGS=${ALIGN:+--align-stage}
+PNORM_ARGS=${PROJ_NORM:+--projector-norm}
 TIMING_ARGS=${TIMING_RUN:+--timing-run ${TIMING_RUN}}
 RESUME_ARGS=${RESUME:+--resume}
 if [ "${STAGE}" = 1 ]; then
@@ -46,5 +48,5 @@ CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0} python -m llm_slt.train \
     --label-smoothing ${LABEL_SMOOTHING:-0.1} \
     --eval-beam 1 --eval-max-samples 0 --eval-bleu-every ${EVAL_BLEU_EVERY:-1} \
     --save-every-steps ${SAVE_EVERY:-2000} \
-    ${GC_ARGS} ${FT_ARGS} ${ALIGN_ARGS} ${INIT_ARGS} ${TIMING_ARGS} ${RESUME_ARGS} \
+    ${GC_ARGS} ${FT_ARGS} ${ALIGN_ARGS} ${PNORM_ARGS} ${INIT_ARGS} ${TIMING_ARGS} ${RESUME_ARGS} \
     --save-dir ${SAVE_DIR} 2>&1 | tee -a ${SAVE_DIR}.log

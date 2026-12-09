@@ -382,3 +382,20 @@ def test_alignment_stage_then_lora(tmp_path, monkeypatch):
               "--epochs", "1", "--progress-seconds", "0"])
     sd2 = torch.load(tmp_path / "lora" / "checkpoint_last.pt")
     assert any(".lora_" in k for k in sd2) and set(sd) <= set(sd2)
+
+
+def test_projector_norm_starts_at_word_embedding_size():
+    cfg = SignLLMConfig(llm_name="tiny", input_type="features", enc_dim=32, enc_layers=1, enc_heads=2, enc_ffn=32,
+                        dropout=0.0, prompt="ASL:", use_lora=False, projector_norm=True)
+    model = SignLLM(cfg, llm=tiny_llm("qwen3"), tokenizer=CharTokenizer(False)).eval()
+    target = model.llm.get_input_embeddings().weight.float().norm(dim=-1).mean()
+    batch = make_batch(model)
+    with torch.no_grad():
+        for name in model.stream_names:            # projector output alone (before the stream-type vector)
+            x = batch["streams"][name] * 1000.0     # large inputs: the output size must not follow them
+            h = model.projectors[name](model.encoders[name](x, batch["pad_mask"]))
+            n = h.float().norm(dim=-1)[~batch["pad_mask"]]
+            assert torch.allclose(n, target.expand_as(n), rtol=1e-3)
+    cfg.projector_norm = False
+    plain = SignLLM(cfg, llm=tiny_llm("qwen3"), tokenizer=CharTokenizer(False))
+    assert all(p.norm is None for p in plain.projectors.values())
