@@ -1,6 +1,8 @@
 # Python 3.10 environment: our training + SHuBERT's own code (their fairseq copy on PYTHONPATH).
 # transformers 5.23 needs Python >= 3.11; 5.20.2 is the newest for 3.10 (supports Qwen3).
 # Rerun tools/check_generation.py on the real Qwen in this environment before relying on decoding.
+# omegaconf 2.0.6 (fairseq) has old metadata that pip >= 24.1 rejects: install with pip < 24.1.
+#   pip install "pip<24.1" && pip install -r requirements-py310.txt
 torch==2.14.1  # 2.15 needs Python >= 3.11; the tests here ran with 2.14.1
 transformers==5.20.2
 peft==0.21.3
