@@ -401,35 +401,60 @@ def test_projector_norm_starts_at_word_embedding_size():
     assert all(p.norm is None for p in plain.projectors.values())
 
 
-def _shubert_format_weights(path, seed=0):
-    """Random weights for our plain SHuBERT, saved with SHuBERT's own key names (as the converter writes)."""
-    from llm_slt.shubert_model import ShubertEncoder
+def _their_shubert_checkpoint(path, seed=0):
+    """A SHuBERT checkpoint in their format ({'model': state dict}) with random weights (their code)."""
+    shubert = pytest.importorskip("examples.shubert.models.shubert")
     torch.manual_seed(seed)
-    enc = ShubertEncoder()
+    m = shubert.SHubertModel(shubert.SHubertConfig())
     with torch.no_grad():
-        for p in enc.parameters():
+        for p in m.parameters():
             p.add_(torch.randn_like(p) * 0.02)
-    sd = {}
-    for k, v in enc.state_dict().items():
-        if k == "pos_conv.weight":
-            sd["encoder.pos_conv.0.weight_v"] = v.clone()
-            sd["encoder.pos_conv.0.weight_g"] = v.norm(dim=(0, 1), keepdim=True)
-        elif k == "pos_conv.bias":
-            sd["encoder.pos_conv.0.bias"] = v.clone()
-        elif k.startswith("layers.") or k.startswith("layer_norm."):
-            sd["encoder." + k] = v.clone()
-        else:
-            sd[k] = v.clone()
-    torch.save(sd, path)
-    return enc.eval()
+    torch.save({"model": m.state_dict()}, path)
+    return m.eval()
 
 
-def test_shubert_weights_roundtrip(tmp_path):
-    from llm_slt.shubert_model import load_shubert_encoder
-    enc = _shubert_format_weights(tmp_path / "w.pt")
-    back = load_shubert_encoder(str(tmp_path / "w.pt"))
-    for (k, a), (_, b) in zip(enc.state_dict().items(), back.state_dict().items()):
-        assert torch.allclose(a, b, atol=1e-6), k
+def test_shubert_per_stream_uses_their_masking(tmp_path):
+    from llm_slt.shubert_streams import SLOTS, ShubertPerStream
+    theirs = _their_shubert_checkpoint(tmp_path / "ck.pt")
+    wrap = ShubertPerStream(str(tmp_path / "ck.pt"))
+    assert not any(p.requires_grad for p in wrap.parameters())
+    T = 9
+    g = torch.Generator().manual_seed(1)
+    full = {"face": torch.randn(T, 384, generator=g), "left_hand": torch.randn(T, 384, generator=g),
+            "right_hand": torch.randn(T, 384, generator=g), "body_posture": torch.randn(T, 14, generator=g)}
+    for i, slot in enumerate(SLOTS):
+        src = [{**full, **{"label_" + k: torch.zeros(T, 1) for k in SLOTS}}]
+        hide = torch.ones(1, T, 4, dtype=torch.bool)
+        hide[:, :, i] = False
+        with torch.no_grad():
+            r = theirs.forward(src, None, mask=True, features_only=True, mask_indices=hide)
+        ref = torch.stack([lr[-1].squeeze(1) for lr in r["layer_results"]])
+        got = wrap(full[slot][None], slot)[:, 0]
+        assert got.shape == (12, T, 768)
+        assert torch.allclose(got, ref, atol=1e-5)            # the other streams' real values do not matter
+    # all four visible: same as their extract_features (as their inference script)
+    src = [{**full, **{"label_" + k: torch.zeros(T, 1) for k in SLOTS}}]
+    with torch.no_grad():
+        r = theirs.extract_features(src, padding_mask=None, kmeans_labels=None, mask=False)
+    ref = torch.stack([lr[-1].squeeze(1) for lr in r["layer_results"]])
+    assert ref.shape == (12, T, 768)
+
+
+def test_shubert_per_stream_batched_with_padding(tmp_path):
+    from llm_slt.shubert_streams import ShubertPerStream
+    _their_shubert_checkpoint(tmp_path / "ck.pt", seed=3)
+    wrap = ShubertPerStream(str(tmp_path / "ck.pt"))
+    lens = [6, 11]
+    xs = [torch.randn(t, 384) for t in lens]
+    batch = torch.zeros(2, 11, 384)
+    pad = torch.ones(2, 11, dtype=torch.bool)
+    for b, (x, t) in enumerate(zip(xs, lens)):
+        batch[b, :t] = x
+        pad[b, :t] = False
+    out = wrap(batch, "left_hand", pad)
+    for b, (x, t) in enumerate(zip(xs, lens)):
+        one = wrap(x[None], "left_hand")[:, 0]
+        assert torch.allclose(out[:, b, :t], one, atol=1e-4), (out[:, b, :t] - one).abs().max()
 
 
 def _write_shubert_inputs(folder, ident, T, seed):
@@ -443,7 +468,7 @@ def _write_shubert_inputs(folder, ident, T, seed):
 
 def test_shubert_streams_inputs_and_separation(tmp_path):
     from llm_slt.data import SignFeatureDataset, collate
-    from llm_slt.shubert_model import load_shubert_encoder
+    from llm_slt.shubert_streams import ShubertPerStream
     feat = tmp_path / "feat"
     feat.mkdir()
     _write_shubert_inputs(str(feat), "a", 6, 0)
@@ -456,9 +481,10 @@ def test_shubert_streams_inputs_and_separation(tmp_path):
     assert torch.equal(st["mouth"], torch.from_numpy(z["mouth"].astype(np.float32)))
     full = SignFeatureDataset(str(tmp_path / "m.jsonl"), str(feat), shubert_face="full")
     assert full.stream_names == ["body", "left", "right", "face"]
-    _shubert_format_weights(tmp_path / "w.pt")
-    cfg = SignLLMConfig(llm_name="tiny", input_type="shubert_streams", shubert_weights=str(tmp_path / "w.pt"),
-                        enc_layers=0, dropout=0.0, prompt="ASL:", use_lora=False, projector_norm=True)
+    _their_shubert_checkpoint(tmp_path / "ck.pt")
+    cfg = SignLLMConfig(llm_name="tiny", input_type="shubert_streams", shubert_checkpoint=str(tmp_path / "ck.pt"),
+                        enc_layers=0, dropout=0.0, prompt="ASL:", use_lora=False, projector="linear",
+                        projector_norm=True)
     model = SignLLM(cfg, llm=tiny_llm("qwen3"), tokenizer=CharTokenizer(False)).eval()
     assert not any(p.requires_grad for p in model.shubert.parameters())
     assert model.layer_weights.shape == (5, 12) and model.layer_weights.requires_grad
@@ -472,8 +498,8 @@ def test_shubert_streams_inputs_and_separation(tmp_path):
     changed = [(h[:, s * T:(s + 1) * T] - h2[:, s * T:(s + 1) * T]).abs().max().item() > 1e-6 for s in range(5)]
     assert changed == [False, True, False, False, False]         # only the left-hand stream's tokens change
     # each stream is SHuBERT with only its slot visible
-    enc = load_shubert_encoder(str(tmp_path / "w.pt"))
-    ref = enc({"face": b["streams"]["mouth"]}, b["pad_mask"], visible="face")
+    enc = ShubertPerStream(str(tmp_path / "ck.pt"))
+    ref = enc(b["streams"]["mouth"], "face", b["pad_mask"])
     w = torch.softmax(model.layer_weights[4].float(), 0)
     mouth_in = torch.einsum("lbtd,l->btd", ref, w)
     expect = model.projectors["mouth"](mouth_in) + model.stream_type.weight[4]
@@ -492,10 +518,11 @@ def test_train_with_shubert_streams(tmp_path, monkeypatch):
         cache = tmp_path / (m + ".feature_frames.json")
         if cache.exists():
             cache.unlink()
-    _shubert_format_weights(tmp_path / "w.pt")
+    _their_shubert_checkpoint(tmp_path / "ck.pt")
     args[args.index("--input-type") + 1] = "shubert_streams"
     args[args.index("--enc-layers") + 1] = "0"
-    main(args + ["--shubert-weights", str(tmp_path / "w.pt"), "--projector-norm", "--max-tokens", "400",
+    main(args + ["--shubert-checkpoint", str(tmp_path / "ck.pt"), "--projector", "linear", "--projector-norm",
+                 "--max-tokens", "400",
                  "--epochs", "1", "--progress-seconds", "0"])
     sd = torch.load(tmp_path / "run" / "checkpoint_last.pt")
     assert "layer_weights" in sd and not any(k.startswith("shubert.") for k in sd)

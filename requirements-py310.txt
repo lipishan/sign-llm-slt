@@ -1,0 +1,14 @@
+# Python 3.10 environment: our training + SHuBERT's own code (their fairseq copy on PYTHONPATH).
+# transformers 5.23 needs Python >= 3.11; 5.20.2 is the newest for 3.10 (supports Qwen3).
+# Rerun tools/check_generation.py on the real Qwen in this environment before relying on decoding.
+torch==2.15.0
+transformers==5.20.2
+peft==0.21.3
+numpy<2
+omegaconf==2.0.6
+hydra-core==1.0.7
+bitarray
+regex
+sacrebleu>=2.4
+scipy
+pytest

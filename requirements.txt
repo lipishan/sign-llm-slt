@@ -1,5 +1,5 @@
 torch==2.15.0
-transformers==5.23.0  # pinned: generate() rules must not change
+transformers==5.23.0  # pinned: generate() rules must not change (Python 3.10 env with SHuBERT: 5.20.2, see requirements-py310.txt)
 peft==0.21.3
 sacrebleu>=2.4
 scipy

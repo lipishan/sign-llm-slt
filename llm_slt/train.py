@@ -54,8 +54,8 @@ def parse_args(argv=None):
                    help="mlp: two-layer MLP (main model); linear: one linear layer, as SHuBERT (SHuBERT baseline)")
     m.add_argument("--projector-norm", action="store_true",
                    help="RMSNorm on the projector output, scale starting at the LLM's mean word-embedding norm")
-    m.add_argument("--shubert-weights", default="",
-                   help="--input-type shubert_streams: weights from tools/convert_shubert_weights.py")
+    m.add_argument("--shubert-checkpoint", default="",
+                   help="--input-type shubert_streams: SHuBERT's checkpoint (needs their fairseq on PYTHONPATH)")
     m.add_argument("--shubert-face", choices=["split", "full"], default="split",
                    help="shubert_streams: split = upper face and mouth each in SHuBERT's face slot (5 streams); "
                         "full = SHuBERT's full-face features (4 streams)")
@@ -136,7 +136,7 @@ def main(argv=None):
                         split_face=args.split_face, input_type=args.input_type, body_source=args.body_source,
                         shubert_layers=args.shubert_layers, projector=args.projector,
                         projector_norm=args.projector_norm,
-                        shubert_weights=args.shubert_weights, shubert_face=args.shubert_face,
+                        shubert_checkpoint=args.shubert_checkpoint, shubert_face=args.shubert_face,
                         enc_dim=args.enc_dim, enc_layers=args.enc_layers, enc_heads=args.enc_heads,
                         enc_ffn=args.enc_ffn, dropout=args.dropout, prompt=args.prompt,
                         lora_r=args.lora_r, lora_alpha=args.lora_alpha, full_finetune=args.full_finetune,

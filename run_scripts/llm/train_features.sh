@@ -9,8 +9,10 @@
 # Options: FUSION=block_diagonal (Option A) | full (Option C); STREAM_ATTN=bidirectional | causal;
 #          LLM=...; GRAD_CKPT=1 (gradient checkpointing); FULL_FT=1 (full fine-tuning ablation);
 #          PROJ_NORM=1 (RMSNorm on projector output at word-embedding scale);
-#          INPUT_TYPE=shubert_streams SHUBERT_WEIGHTS=<converted weights> ENC_LAYERS=0 [SHUBERT_FACE=split|full]
-#              (each stream through SHuBERT's pretrained transformer alone, others hidden; frozen);
+#          INPUT_TYPE=shubert_streams SHUBERT_CKPT=shubert_weights/checkpoint_836_400000.pt ENC_LAYERS=0
+#              PROJECTOR=linear PROJ_NORM=1 [SHUBERT_FACE=split|full] (each stream through SHuBERT's own
+#              pretrained model alone, others hidden by its placeholder; frozen). Needs the Python 3.10 env
+#              and SHUBERT_FAIRSEQ=<SHuBERT repo>/fairseq (added to PYTHONPATH);
 #          ALIGN=1 (alignment stage: LLM frozen, no LoRA; then a LoRA run with INIT_FROM=<its checkpoint_last.pt>);
 #          LABEL_SMOOTHING=0.1 (ablation: 0, 0.2)
 # Diagnostics: INPUT_TYPE=shubert FEAT_ROOT=<SHuBERT output folder> ENC_LAYERS=0 PROJECTOR=linear (SHuBERT-feature baseline);
@@ -29,7 +31,10 @@ GC_ARGS=${GRAD_CKPT:+--gradient-checkpointing}
 FT_ARGS=${FULL_FT:+--full-finetune}
 ALIGN_ARGS=${ALIGN:+--align-stage}
 PNORM_ARGS=${PROJ_NORM:+--projector-norm}
-SHUB_ARGS=${SHUBERT_WEIGHTS:+--shubert-weights ${SHUBERT_WEIGHTS} --shubert-face ${SHUBERT_FACE:-split}}
+SHUB_ARGS=${SHUBERT_CKPT:+--shubert-checkpoint ${SHUBERT_CKPT} --shubert-face ${SHUBERT_FACE:-split}}
+if [ -n "${SHUBERT_CKPT}" ]; then
+    export PYTHONPATH="${SHUBERT_FAIRSEQ:?set SHUBERT_FAIRSEQ=<SHuBERT repo>/fairseq}${PYTHONPATH:+:${PYTHONPATH}}"
+fi
 TIMING_ARGS=${TIMING_RUN:+--timing-run ${TIMING_RUN}}
 RESUME_ARGS=${RESUME:+--resume}
 if [ "${STAGE}" = 1 ]; then

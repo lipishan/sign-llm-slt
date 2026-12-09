@@ -254,7 +254,7 @@ def load_shubert(path: str) -> Dict[str, torch.Tensor]:
 
 # ---------------------------------------------------------------- per-stream SHuBERT (option (a), 2026-12-09)
 # Each stream goes through SHuBERT's pretrained transformer alone, with the other three SHuBERT slots
-# hidden by SHuBERT's own placeholder vector (llm_slt/shubert_model.py). Stream name -> (SHuBERT slot,
+# hidden by SHuBERT's own placeholder vector (llm_slt/shubert_streams.py, their code). Stream name -> (SHuBERT slot,
 # key in our .npz). "split": upper face and mouth crops each in the face slot (our 5 streams);
 # "full": SHuBERT's full-face features (4 streams). Inputs are passed exactly as SHuBERT's inference
 # gets them (body_posture unchanged, including its -9999 values).
