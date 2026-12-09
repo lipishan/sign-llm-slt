@@ -120,8 +120,13 @@ class SignLLM(nn.Module):
     def trainable_state_dict(self) -> Dict[str, torch.Tensor]:
         return {k: v.detach().cpu() for k, v in self.named_parameters() if v.requires_grad}
 
-    def load_trainable_state_dict(self, sd: Dict[str, torch.Tensor]) -> None:
+    def load_trainable_state_dict(self, sd: Dict[str, torch.Tensor], allow_missing_lora: bool = False) -> None:
         missing = [k for k, v in self.named_parameters() if v.requires_grad and k not in sd]
+        if allow_missing_lora:
+            lora = [k for k in missing if ".lora_" in k]
+            if lora:
+                print(f"{len(lora)} LoRA tensors not in the checkpoint: they start fresh (LoRA starts as a no-op)")
+            missing = [k for k in missing if ".lora_" not in k]
         if missing:
             raise KeyError(f"checkpoint is missing {len(missing)} trainable tensors, e.g. {missing[:3]}")
         self.load_state_dict(sd, strict=False)

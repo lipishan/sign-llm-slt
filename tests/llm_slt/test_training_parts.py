@@ -367,3 +367,18 @@ def test_length_stats_and_token_scale(tmp_path, monkeypatch, capsys):
     assert res["video_tokens"]["body"]["tokens"] == sum(8 + 3 * i for i in range(6))
     assert res["llm_embeddings_whole_vocabulary"]["tokens"] == 100
     assert "[token scale]" in capsys.readouterr().out
+
+
+def test_alignment_stage_then_lora(tmp_path, monkeypatch):
+    from llm_slt.train import main
+    args = _setup(tmp_path, monkeypatch)
+    a = [x if x != str(tmp_path / "run") else str(tmp_path / "align") for x in args]
+    main(a + ["--align-stage", "--max-tokens", "400", "--epochs", "1", "--progress-seconds", "0"])
+    sd = torch.load(tmp_path / "align" / "checkpoint_last.pt")
+    assert sd and not any(k.startswith("llm.") for k in sd)            # LLM frozen, no LoRA
+    assert json.loads((tmp_path / "align" / "config.json").read_text())["use_lora"] is False
+    b = [x if x != str(tmp_path / "run") else str(tmp_path / "lora") for x in args]
+    main(b + ["--init-from", str(tmp_path / "align" / "checkpoint_last.pt"), "--max-tokens", "400",
+              "--epochs", "1", "--progress-seconds", "0"])
+    sd2 = torch.load(tmp_path / "lora" / "checkpoint_last.pt")
+    assert any(".lora_" in k for k in sd2) and set(sd) <= set(sd2)

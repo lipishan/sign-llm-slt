@@ -55,6 +55,9 @@ def parse_args(argv=None):
     m.add_argument("--enc-ffn", type=int, default=2048)
     m.add_argument("--dropout", type=float, default=0.1)
     m.add_argument("--full-finetune", action="store_true", help="ablation: train all LLM weights instead of LoRA")
+    m.add_argument("--align-stage", action="store_true",
+                   help="alignment stage: LLM frozen, no LoRA; trains only encoders, projectors and stream-type "
+                        "embeddings (as LLaVA's first stage). Continue with LoRA via --init-from this run's checkpoint")
     m.add_argument("--lora-r", type=int, default=16)
     m.add_argument("--lora-alpha", type=int, default=32)
     m.add_argument("--prompt", default=SignLLMConfig.prompt)
@@ -126,6 +129,7 @@ def main(argv=None):
                         enc_dim=args.enc_dim, enc_layers=args.enc_layers, enc_heads=args.enc_heads,
                         enc_ffn=args.enc_ffn, dropout=args.dropout, prompt=args.prompt,
                         lora_r=args.lora_r, lora_alpha=args.lora_alpha, full_finetune=args.full_finetune,
+                        use_lora=not args.align_stage,
                         torch_dtype=args.torch_dtype)
     if args.resume:
         check_resume_args(args)
@@ -161,8 +165,8 @@ def main(argv=None):
 
     llm_params = [p for n, p in model.named_parameters() if p.requires_grad and n.startswith("llm.")]
     other = [p for n, p in model.named_parameters() if p.requires_grad and not n.startswith("llm.")]
-    opt = torch.optim.AdamW([{"params": other, "lr": args.lr}, {"params": llm_params, "lr": args.lora_lr}],
-                            weight_decay=args.weight_decay)
+    groups = [{"params": other, "lr": args.lr}] + ([{"params": llm_params, "lr": args.lora_lr}] if llm_params else [])
+    opt = torch.optim.AdamW(groups, weight_decay=args.weight_decay)
     total = math.ceil(len(sampler) / args.grad_accum) * args.epochs
 
     def lr_lambda(step):
@@ -174,7 +178,7 @@ def main(argv=None):
 
     n_llm = sum(p.numel() for p in llm_params)
     print(f"trainable parameters: {(n_llm + sum(p.numel() for p in other)) / 1e6:.1f}M "
-          f"({'full LLM' if args.full_finetune else 'LoRA'} {n_llm / 1e6:.1f}M, encoders/projectors/stream types "
+          f"({'full LLM' if args.full_finetune else 'LLM frozen, no LoRA (alignment stage)' if args.align_stage else 'LoRA'} {n_llm / 1e6:.1f}M, encoders/projectors/stream types "
           f"{sum(p.numel() for p in other) / 1e6:.1f}M)", flush=True)
     autocast = torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda")
 
@@ -347,9 +351,10 @@ def make_dataset(args, manifest, excluded_path=None):
 
 
 def load_init(model, path: str) -> None:
-    """Start from another run's trainable weights (stage 1 -> stage 2)."""
+    """Start from another run's trainable weights (stage 1 -> stage 2; alignment stage -> LoRA training).
+    LoRA weights missing from an alignment-stage checkpoint start fresh (LoRA starts as a no-op)."""
     sd = torch.load(path, map_location="cpu")
-    model.load_trainable_state_dict(sd)
+    model.load_trainable_state_dict(sd, allow_missing_lora=True)
     print(f"initialized {len(sd)} trainable tensors from {path}")
 
 
