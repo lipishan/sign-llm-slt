@@ -7,7 +7,6 @@ Random weights (same in both models): checks the computation, not a checkpoint.
 import os
 import sys
 
-import numpy as np
 import pytest
 import torch
 
