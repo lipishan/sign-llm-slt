@@ -99,6 +99,11 @@ def parse_args(argv=None):
                    help="trainable weights to start from (e.g. stage 1 checkpoint_best.pt); same model settings needed")
     e.add_argument("--eval-every", type=int, default=0, help="steps between evaluations (0 = once per epoch)")
     e.add_argument("--eval-beam", type=int, default=1)
+    e.add_argument("--eval-bleu-epochs", type=int, nargs="*", default=[],
+                   help="BLEU only after these epochs (1-based, e.g. 3 5); overrides --eval-bleu-every. "
+                        "The validation loss is computed after every epoch")
+    e.add_argument("--best-metric", choices=["bleu", "loss"], default="bleu",
+                   help="checkpoint_best.pt: highest validation BLEU, or lowest validation nll_loss (fairseq default)")
     e.add_argument("--eval-bleu-every", type=int, default=1,
                    help="BLEU (generation) at every Nth validation and the last; validation loss is computed every time")
     e.add_argument("--eval-max-samples", type=int, default=0, help="0 = the whole validation set")
@@ -197,13 +202,14 @@ def main(argv=None):
         return timing_run(args, model, train_ds, sampler, sizes, col, opt, autocast, device, llm_params + other)
 
     log = open(os.path.join(args.save_dir, "train_log.jsonl"), "a")
-    best_bleu, step, t0 = -1.0, 0, time.time()
+    best_bleu, best_loss, step, t0 = -1.0, float("inf"), 0, time.time()
     start_epoch, start_batch, rng_state = 0, 0, None
     resume_path = os.path.join(args.save_dir, "checkpoint_resume.pt")
     if args.resume:
         st = torch.load(resume_path, map_location="cpu", weights_only=False)
         model.load_trainable_state_dict(st["model"])
         opt.load_state_dict(st["opt"]); sched.load_state_dict(st["sched"])
+        best_loss = st.get("best_loss", float("inf"))
         step, best_bleu, start_epoch, start_batch, rng_state = (st["step"], st["best_bleu"], st["epoch"],
                                                                 st["batch_in_epoch"], st["rng"])
         print(f"resumed from {resume_path}: epoch {start_epoch + 1}, batch {start_batch}, step {step}, "
@@ -211,21 +217,25 @@ def main(argv=None):
 
     def save_resume(epoch, batch_in_epoch):
         state = {"model": model.trainable_state_dict(), "opt": opt.state_dict(), "sched": sched.state_dict(),
-                 "step": step, "best_bleu": best_bleu, "epoch": epoch, "batch_in_epoch": batch_in_epoch,
+                 "step": step, "best_bleu": best_bleu, "best_loss": best_loss, "epoch": epoch,
+                 "batch_in_epoch": batch_in_epoch,
                  "rng": get_rng_state(), "args": vars(args)}
         torch.save(state, resume_path + ".tmp")
         os.replace(resume_path + ".tmp", resume_path)          # never a half-written checkpoint
 
     n_valid = [0]
 
-    def evaluate_and_save(tag, last=False):
-        nonlocal best_bleu
+    def evaluate_and_save(tag, last=False, epoch_no=None):
+        nonlocal best_bleu, best_loss
         model.eval()
         n_valid[0] += 1
         n = min(len(valid_ds), args.eval_max_samples) if args.eval_max_samples else len(valid_ds)
         metrics = valid_losses(model, valid_ds, np.arange(n), device, args.max_tokens, args.label_smoothing,
                                progress_seconds=args.progress_seconds, label=f"validation loss {tag}")
-        do_bleu = last or args.eval_bleu_every <= 1 or n_valid[0] % args.eval_bleu_every == 0
+        if args.eval_bleu_epochs:
+            do_bleu = epoch_no in args.eval_bleu_epochs
+        else:
+            do_bleu = last or args.eval_bleu_every <= 1 or n_valid[0] % args.eval_bleu_every == 0
         if do_bleu:
             hyps, refs, _, ntok, limit = translate(
                 model, valid_ds, device, max_tokens=args.max_tokens, num_beams=args.eval_beam,
@@ -237,10 +247,18 @@ def main(argv=None):
         print(json.dumps(rec), flush=True)
         log.write(json.dumps(rec) + "\n"); log.flush()
         torch.save(model.trainable_state_dict(), os.path.join(args.save_dir, "checkpoint_last.pt"))
-        if do_bleu and metrics["bleu"] > best_bleu:
-            best_bleu = metrics["bleu"]
+        if do_bleu:
+            best_bleu = max(best_bleu, metrics["bleu"])
+        better = (metrics["nll_loss"] < best_loss) if args.best_metric == "loss" else (do_bleu and metrics["bleu"] >= best_bleu)
+        best_loss = min(best_loss, metrics["nll_loss"])
+        if better:
             torch.save(model.trainable_state_dict(), os.path.join(args.save_dir, "checkpoint_best.pt"))
-            with open(os.path.join(args.save_dir, "valid_best_hyps.txt"), "w") as f:
+            print(f"checkpoint_best.pt <- {tag} (best validation {args.best_metric})", flush=True)
+            if do_bleu:
+                with open(os.path.join(args.save_dir, "valid_best_hyps.txt"), "w") as f:
+                    f.write("\n".join(hyps) + "\n")
+        if do_bleu:
+            with open(os.path.join(args.save_dir, f"valid_hyps_{tag}.txt"), "w") as f:
                 f.write("\n".join(hyps) + "\n")
 
     model.train()
@@ -284,9 +302,9 @@ def main(argv=None):
                       f"step {step}  loss {out['loss'].item():.4f}  nll_loss {out['nll_loss'].item():.4f}  lr {sched.get_last_lr()[0]:.2e}  "
                       f"{ep_tokens / max(el, 1e-9):.0f} tokens/s  epoch time left ~{left / 3600:.2f} h", flush=True)
         if not args.eval_every:
-            evaluate_and_save(f"epoch{epoch}", last=epoch + 1 == args.epochs)
+            evaluate_and_save(f"epoch{epoch}", last=epoch + 1 == args.epochs, epoch_no=epoch + 1)
         save_resume(epoch + 1, 0)
-    print(f"best valid BLEU: {best_bleu:.2f}")
+    print(f"best valid BLEU: {best_bleu:.2f}; best valid nll_loss: {best_loss:.4f}")
 
 
 def timing_run(args, model, ds, sampler, sizes, col, opt, autocast, device, params):
@@ -326,7 +344,8 @@ def timing_run(args, model, ds, sampler, sizes, col, opt, autocast, device, para
 # arguments that may differ between a run and its --resume (paths, workers, printing); all others must match
 RESUME_MAY_DIFFER = {"resume", "num_workers", "progress_seconds", "log_every", "stop_after_steps", "feat_root",
                      "smplx_root", "face_root", "train_manifest", "valid_manifest", "save_dir", "init_from",
-                     "timing_run", "save_every_steps", "eval_max_samples", "eval_bleu_every"}   # validation size: no effect on training
+                     "timing_run", "save_every_steps", "eval_max_samples", "eval_bleu_every",
+                     "eval_bleu_epochs", "best_metric", "eval_max_new_tokens"}   # validation size: no effect on training
 
 
 def check_resume_args(args):

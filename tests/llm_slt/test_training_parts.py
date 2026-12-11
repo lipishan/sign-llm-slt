@@ -549,7 +549,7 @@ def test_generation_limit_cut_equals_separate_run(tmp_path, monkeypatch, capsys)
     # the same numbers as a separate run with limit 3
     cfg = SignLLMConfig.load(str(tmp_path / "run" / "config.json"))
     model = SignLLM(cfg)
-    model.load_trainable_state_dict(check_generation_limit.load_weights(str(tmp_path / "run" / "checkpoint_resume.pt")))
+    model.load_trainable_state_dict(__import__("llm_slt.evaluate", fromlist=["load_weights"]).load_weights(str(tmp_path / "run" / "checkpoint_resume.pt")))
     model.eval()
     targs = json.loads((tmp_path / "run" / "train_args.json").read_text())
     ds = make_dataset(targs, str(tmp_path / "valid.jsonl"))
@@ -557,3 +557,22 @@ def test_generation_limit_cut_equals_separate_run(tmp_path, monkeypatch, capsys)
     from llm_slt.evaluate import score
     assert res["by_limit"]["3"]["bleu"] == score(h3, r3)["bleu"]
     assert res["by_limit"]["3"]["hit_length_limit"] == round(sum(n >= 3 for n in n3) / len(n3), 4)
+
+
+def test_best_by_loss_bleu_epochs_and_resume_with_new_validation(tmp_path, monkeypatch, capsys):
+    from llm_slt.train import main
+    args = _setup(tmp_path, monkeypatch)
+    main(args + ["--max-tokens", "400", "--epochs", "3", "--stop-after-steps", "2", "--progress-seconds", "0"])
+    # resume with other validation settings: allowed (they do not change training)
+    main(args + ["--max-tokens", "400", "--epochs", "3", "--resume", "--best-metric", "loss",
+                 "--eval-bleu-epochs", "2", "3", "--eval-max-new-tokens", "4", "--progress-seconds", "0"])
+    val = [json.loads(l) for l in (tmp_path / "run" / "train_log.jsonl").read_text().splitlines() if '"tag"' in l]
+    assert [("bleu" in r) for r in val] == [False, True, True]
+    assert all("nll_loss" in r for r in val)
+    assert [r["max_new_tokens"] for r in val if "bleu" in r] == [4, 4]
+    out = capsys.readouterr().out
+    best = [l for l in out.splitlines() if l.startswith("checkpoint_best.pt <-")]
+    losses = [r["nll_loss"] for r in val]
+    expect = [i for i, x in enumerate(losses) if x < min(losses[:i], default=float("inf"))]
+    assert len(best) == len(expect) and (tmp_path / "run" / "checkpoint_best.pt").exists()
+    assert (tmp_path / "run" / "valid_hyps_epoch2.txt").exists()

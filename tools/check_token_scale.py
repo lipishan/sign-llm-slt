@@ -110,6 +110,7 @@ def measure(model, ds, device, max_tokens=16384, num_workers=0, progress_seconds
 
 
 def main(argv=None):
+    from llm_slt.evaluate import load_weights
     from llm_slt.model import SignLLM, SignLLMConfig
     from llm_slt.train import make_dataset
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -130,7 +131,7 @@ def main(argv=None):
     cfg = SignLLMConfig.load(os.path.join(args.ckpt_dir, "config.json"))
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = SignLLM(cfg)
-    model.load_trainable_state_dict(torch.load(os.path.join(args.ckpt_dir, args.checkpoint), map_location="cpu"))
+    model.load_trainable_state_dict(load_weights(os.path.join(args.ckpt_dir, args.checkpoint)))
     model.to(device).eval()
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     ds = make_dataset({**targs, "feat_root": args.feat_root,

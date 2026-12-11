@@ -27,14 +27,9 @@ import torch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
-def load_weights(path: str) -> dict:
-    """A trainable-weights file, or the 'model' part of checkpoint_resume.pt."""
-    sd = torch.load(path, map_location="cpu", weights_only=False)
-    return sd["model"] if isinstance(sd, dict) and "model" in sd and "opt" in sd else sd
-
-
 def main(argv=None):
     from llm_slt.evaluate import length_stats, score, translate
+    from llm_slt.evaluate import load_weights
     from llm_slt.model import SignLLM, SignLLMConfig
     from llm_slt.train import make_dataset
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)

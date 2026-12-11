@@ -151,6 +151,12 @@ def translate(model, dataset, device, max_tokens=16384, num_beams=1, max_new_tok
     return hyps, refs, ids
 
 
+def load_weights(path: str) -> dict:
+    """A trainable-weights file (checkpoint_last/best.pt), or the 'model' part of checkpoint_resume.pt."""
+    sd = torch.load(path, map_location="cpu", weights_only=False)
+    return sd["model"] if isinstance(sd, dict) and "model" in sd and "opt" in sd else sd
+
+
 def length_stats(hyps: List[str], refs: List[str], n_tokens: List[int], limit: int) -> dict:
     """Did the model learn to stop? Share of outputs that reached the length limit without the end
     token, and mean output / reference length in words."""
