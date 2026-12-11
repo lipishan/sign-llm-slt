@@ -110,7 +110,7 @@ def ablate(batch: dict, stream: Optional[str], mode: str, generator: torch.Gener
 @torch.no_grad()
 def translate(model, dataset, device, max_tokens=16384, num_beams=1, max_new_tokens=None,
               max_samples=0, ablate_stream=None, ablation="zero", seed=0, decoder="hf",
-              progress_seconds=30, label="translate", return_lengths=False):
+              progress_seconds=30, label="translate", return_lengths=False, return_token_ids=False):
     """Returns hypotheses, references and ids in manifest order (and, with return_lengths, the
     number of generated tokens per clip and the length limit used). decoder="hf": Hugging Face
     generate() (default); "own": our decoding loop (same rules). Batches by token budget;
@@ -135,7 +135,7 @@ def translate(model, dataset, device, max_tokens=16384, num_beams=1, max_new_tok
         with autocast:
             tok = gen(to_device(batch, device), num_beams=num_beams, max_new_tokens=max_new_tokens, return_ids=True)
         for i, t, r in zip(batch["ids"], tok, batch["texts"]):
-            out[i] = (model.tokenizer.decode(t, skip_special_tokens=True).strip(), r, len(t))
+            out[i] = (model.tokenizer.decode(t, skip_special_tokens=True).strip(), r, len(t), list(t))
         if time.time() - t_print >= progress_seconds or k == len(sampler):
             t_print = time.time()
             el = t_print - t0
@@ -143,6 +143,8 @@ def translate(model, dataset, device, max_tokens=16384, num_beams=1, max_new_tok
                   f"~{el / k * (len(sampler) - k) / 60:.1f} min left", flush=True)
     ids = [dataset.items[i]["id"] for i in indices]
     hyps, refs = [out[i][0] for i in ids], [out[i][1] for i in ids]
+    if return_token_ids:                                   # generated tokens per clip (end token cut off)
+        return hyps, refs, ids, [out[i][3] for i in ids]
     if return_lengths:
         limit = max_new_tokens if max_new_tokens is not None else model.default_max_new_tokens()
         return hyps, refs, ids, [out[i][2] for i in ids], limit

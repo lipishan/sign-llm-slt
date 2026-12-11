@@ -528,3 +528,32 @@ def test_train_with_shubert_streams(tmp_path, monkeypatch):
     assert "layer_weights" in sd and not any(k.startswith("shubert.") for k in sd)
     cfg = json.loads((tmp_path / "run" / "config.json").read_text())
     assert cfg["input_type"] == "shubert_streams" and cfg["shubert_face"] == "split"
+
+
+def test_generation_limit_cut_equals_separate_run(tmp_path, monkeypatch, capsys):
+    """Greedy outputs cut at L tokens = decoding with limit L (what the limit check relies on)."""
+    from llm_slt.evaluate import translate
+    from llm_slt.model import SignLLM as _M  # noqa: F401
+    from llm_slt.train import main, make_dataset
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "tools"))
+    import check_generation_limit
+    args = _setup(tmp_path, monkeypatch)
+    main(args + ["--max-tokens", "400", "--epochs", "1", "--progress-seconds", "0"])
+    out = tmp_path / "lim.json"
+    check_generation_limit.main(["--ckpt-dir", str(tmp_path / "run"), "--checkpoint", "checkpoint_resume.pt",
+                                 "--manifest", str(tmp_path / "valid.jsonl"), "--feat-root", str(tmp_path / "feat"),
+                                 "--num-clips", "0", "--limits", "6", "3", "--max-tokens", "400",
+                                 "--progress-seconds", "0", "--out", str(out)])
+    res = json.loads(out.read_text())
+    assert set(res["by_limit"]) == {"6", "3"} and res["reference_tokens"]["clips"] == 6
+    # the same numbers as a separate run with limit 3
+    cfg = SignLLMConfig.load(str(tmp_path / "run" / "config.json"))
+    model = SignLLM(cfg)
+    model.load_trainable_state_dict(check_generation_limit.load_weights(str(tmp_path / "run" / "checkpoint_resume.pt")))
+    model.eval()
+    targs = json.loads((tmp_path / "run" / "train_args.json").read_text())
+    ds = make_dataset(targs, str(tmp_path / "valid.jsonl"))
+    h3, r3, _, n3, _ = translate(model, ds, torch.device("cpu"), max_tokens=400, max_new_tokens=3, return_lengths=True)
+    from llm_slt.evaluate import score
+    assert res["by_limit"]["3"]["bleu"] == score(h3, r3)["bleu"]
+    assert res["by_limit"]["3"]["hit_length_limit"] == round(sum(n >= 3 for n in n3) / len(n3), 4)
