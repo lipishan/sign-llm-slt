@@ -576,3 +576,40 @@ def test_best_by_loss_bleu_epochs_and_resume_with_new_validation(tmp_path, monke
     expect = [i for i, x in enumerate(losses) if x < min(losses[:i], default=float("inf"))]
     assert len(best) == len(expect) and (tmp_path / "run" / "checkpoint_best.pt").exists()
     assert (tmp_path / "run" / "valid_hyps_epoch2.txt").exists()
+
+
+def test_inverse_sqrt_schedule_and_patience(tmp_path, monkeypatch, capsys):
+    import math as _m
+    from llm_slt.train import main
+    args = _setup(tmp_path, monkeypatch)
+    # learning rate: linear warmup, then lr * sqrt(warmup / n) (fairseq inverse_sqrt), no planned end
+    main(args + ["--max-tokens", "400", "--epochs", "6", "--warmup-steps", "2", "--lr-scheduler", "inverse_sqrt",
+                 "--best-metric", "loss", "--patience", "1", "--lr", "0.0", "--lora-lr", "0.0",
+                 "--progress-seconds", "0", "--log-every", "1"])
+    out = capsys.readouterr().out
+    recs = [json.loads(l) for l in (tmp_path / "run" / "train_log.jsonl").read_text().splitlines()]
+    val = [r for r in recs if "tag" in r]
+    # lr 0: the loss cannot improve, so patience 1 stops after the 2nd validation
+    assert len(val) == 2 and "early stop after epoch 2" in out
+    # schedule values, from a run with a real lr
+    tmp2 = tmp_path / "b"
+    tmp2.mkdir()
+    a2 = [x if x != str(tmp_path / "run") else str(tmp2 / "run") for x in args]
+    main(a2 + ["--max-tokens", "400", "--epochs", "2", "--warmup-steps", "2", "--lr-scheduler", "inverse_sqrt",
+               "--lr", "1.0", "--lora-lr", "1.0", "--progress-seconds", "0", "--log-every", "1"])
+    lrs = [r["lr"] for r in (json.loads(l) for l in (tmp2 / "run" / "train_log.jsonl").read_text().splitlines()) if "lr" in r]
+    for k, lr in enumerate(lrs, start=1):          # lr after update k is the multiplier for step k
+        n = k + 1
+        expect = n / 2 if k < 2 else _m.sqrt(2 / n)
+        assert abs(lr - expect) < 1e-9, (k, lr, expect)
+
+
+def test_resume_of_run_saved_before_new_settings(tmp_path, monkeypatch):
+    from llm_slt.train import main
+    args = _setup(tmp_path, monkeypatch)
+    main(args + ["--max-tokens", "400", "--epochs", "2", "--stop-after-steps", "2", "--progress-seconds", "0"])
+    ta = tmp_path / "run" / "train_args.json"
+    d = json.loads(ta.read_text())
+    del d["lr_scheduler"], d["patience"]                       # as written by the current stage 1 run
+    ta.write_text(json.dumps(d))
+    main(args + ["--max-tokens", "400", "--epochs", "2", "--resume", "--progress-seconds", "0"])

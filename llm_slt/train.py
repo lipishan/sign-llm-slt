@@ -83,6 +83,12 @@ def parse_args(argv=None):
     o.add_argument("--lora-lr", type=float, default=2e-4)
     o.add_argument("--weight-decay", type=float, default=0.01)
     o.add_argument("--warmup-steps", type=int, default=1000)
+    o.add_argument("--lr-scheduler", choices=["cosine", "inverse_sqrt"], default="cosine",
+                   help="cosine: linear warmup, then cosine decay to 0 over --epochs; inverse_sqrt: fairseq's "
+                        "translation recipe, linear warmup, then lr * sqrt(warmup / step) (no planned end)")
+    o.add_argument("--patience", type=int, default=0,
+                   help="as fairseq --patience: stop if the --best-metric has not improved for this many "
+                        "consecutive validations (0 = off); --epochs is then the upper limit")
     o.add_argument("--label-smoothing", type=float, default=0.1)
     o.add_argument("--clip-norm", type=float, default=1.0)
     o.add_argument("--gradient-checkpointing", action="store_true")
@@ -186,8 +192,11 @@ def main(argv=None):
     total = math.ceil(len(sampler) / args.grad_accum) * args.epochs
 
     def lr_lambda(step):
+        n = step + 1                                   # updates done after this step (fairseq num_updates)
         if step < args.warmup_steps:
-            return (step + 1) / args.warmup_steps
+            return n / args.warmup_steps
+        if args.lr_scheduler == "inverse_sqrt":         # fairseq: decay_factor * n ** -0.5, continuous at warmup
+            return (args.warmup_steps / n) ** 0.5
         frac = (step - args.warmup_steps) / max(1, total - args.warmup_steps)
         return 0.5 * (1 + math.cos(math.pi * min(1.0, frac)))
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda)
@@ -203,6 +212,7 @@ def main(argv=None):
 
     log = open(os.path.join(args.save_dir, "train_log.jsonl"), "a")
     best_bleu, best_loss, step, t0 = -1.0, float("inf"), 0, time.time()
+    no_improve = [0]                                    # consecutive validations without improvement (--patience)
     start_epoch, start_batch, rng_state = 0, 0, None
     resume_path = os.path.join(args.save_dir, "checkpoint_resume.pt")
     if args.resume:
@@ -210,6 +220,7 @@ def main(argv=None):
         model.load_trainable_state_dict(st["model"])
         opt.load_state_dict(st["opt"]); sched.load_state_dict(st["sched"])
         best_loss = st.get("best_loss", float("inf"))
+        no_improve[0] = st.get("no_improve", 0)
         step, best_bleu, start_epoch, start_batch, rng_state = (st["step"], st["best_bleu"], st["epoch"],
                                                                 st["batch_in_epoch"], st["rng"])
         print(f"resumed from {resume_path}: epoch {start_epoch + 1}, batch {start_batch}, step {step}, "
@@ -217,7 +228,7 @@ def main(argv=None):
 
     def save_resume(epoch, batch_in_epoch):
         state = {"model": model.trainable_state_dict(), "opt": opt.state_dict(), "sched": sched.state_dict(),
-                 "step": step, "best_bleu": best_bleu, "best_loss": best_loss, "epoch": epoch,
+                 "step": step, "best_bleu": best_bleu, "best_loss": best_loss, "no_improve": no_improve[0], "epoch": epoch,
                  "batch_in_epoch": batch_in_epoch,
                  "rng": get_rng_state(), "args": vars(args)}
         torch.save(state, resume_path + ".tmp")
@@ -251,6 +262,11 @@ def main(argv=None):
             best_bleu = max(best_bleu, metrics["bleu"])
         better = (metrics["nll_loss"] < best_loss) if args.best_metric == "loss" else (do_bleu and metrics["bleu"] >= best_bleu)
         best_loss = min(best_loss, metrics["nll_loss"])
+        if args.best_metric == "loss" or do_bleu:       # a validation that measured the metric
+            no_improve[0] = 0 if better else no_improve[0] + 1
+            if args.patience:
+                print(f"[patience] {no_improve[0]}/{args.patience} validations without a better {args.best_metric}",
+                      flush=True)
         if better:
             torch.save(model.trainable_state_dict(), os.path.join(args.save_dir, "checkpoint_best.pt"))
             print(f"checkpoint_best.pt <- {tag} (best validation {args.best_metric})", flush=True)
@@ -288,6 +304,11 @@ def main(argv=None):
                     log.write(json.dumps(rec) + "\n"); log.flush()
                 if args.eval_every and step % args.eval_every == 0:
                     evaluate_and_save(f"step{step}")
+                    if args.patience and no_improve[0] >= args.patience:
+                        save_resume(epoch, i + 1)
+                        print(f"early stop at step {step}: no better validation {args.best_metric} for "
+                              f"{args.patience} validations (--patience); best: checkpoint_best.pt", flush=True)
+                        return
                 if args.save_every_steps and step % args.save_every_steps == 0 and i + 1 < n_batches:
                     save_resume(epoch, i + 1)
                 if args.stop_after_steps and step >= args.stop_after_steps:
@@ -304,6 +325,10 @@ def main(argv=None):
         if not args.eval_every:
             evaluate_and_save(f"epoch{epoch}", last=epoch + 1 == args.epochs, epoch_no=epoch + 1)
         save_resume(epoch + 1, 0)
+        if args.patience and no_improve[0] >= args.patience:
+            print(f"early stop after epoch {epoch + 1}: no better validation {args.best_metric} for "
+                  f"{args.patience} validations (--patience); best: checkpoint_best.pt", flush=True)
+            break
     print(f"best valid BLEU: {best_bleu:.2f}; best valid nll_loss: {best_loss:.4f}")
 
 
@@ -345,13 +370,16 @@ def timing_run(args, model, ds, sampler, sizes, col, opt, autocast, device, para
 RESUME_MAY_DIFFER = {"resume", "num_workers", "progress_seconds", "log_every", "stop_after_steps", "feat_root",
                      "smplx_root", "face_root", "train_manifest", "valid_manifest", "save_dir", "init_from",
                      "timing_run", "save_every_steps", "eval_max_samples", "eval_bleu_every",
-                     "eval_bleu_epochs", "best_metric", "eval_max_new_tokens"}   # validation size: no effect on training
+                     "eval_bleu_epochs", "best_metric", "eval_max_new_tokens", "patience"}
+# settings added after some runs started: a run saved without them used these values
+ADDED_LATER = {"lr_scheduler": "cosine", "patience": 0}   # validation size: no effect on training
 
 
 def check_resume_args(args):
     with open(os.path.join(args.save_dir, "train_args.json")) as f:
         old = json.load(f)
-    diff = {k: (old.get(k), v) for k, v in vars(args).items() if k not in RESUME_MAY_DIFFER and old.get(k) != v}
+    diff = {k: (old.get(k, ADDED_LATER.get(k)), v) for k, v in vars(args).items()
+            if k not in RESUME_MAY_DIFFER and old.get(k, ADDED_LATER.get(k)) != v}
     if diff:
         raise SystemExit("--resume needs the same training settings as the run being continued; different: "
                          + ", ".join(f"{k}: {a!r} -> {b!r}" for k, (a, b) in diff.items()))
