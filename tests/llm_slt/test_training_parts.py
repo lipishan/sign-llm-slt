@@ -613,3 +613,69 @@ def test_resume_of_run_saved_before_new_settings(tmp_path, monkeypatch):
     del d["lr_scheduler"], d["patience"]                       # as written by the current stage 1 run
     ta.write_text(json.dumps(d))
     main(args + ["--max-tokens", "400", "--epochs", "2", "--resume", "--progress-seconds", "0"])
+
+
+def test_shubert_fine_tuning_gradients_and_checkpointing(tmp_path):
+    """Trainable per-stream SHuBERT: gradients reach SHuBERT; recomputing in backward gives the same gradients;
+    each stream's tokens still depend only on that stream."""
+    _their_shubert_checkpoint(tmp_path / "ck.pt")
+    T = 7
+    g = torch.Generator().manual_seed(0)
+    streams = {"body": torch.randn(1, T, 14, generator=g), "left": torch.randn(1, T, 384, generator=g),
+               "right": torch.randn(1, T, 384, generator=g), "upper_face": torch.randn(1, T, 384, generator=g),
+               "mouth": torch.randn(1, T, 384, generator=g)}
+    pad = torch.zeros(1, T, dtype=torch.bool)
+    grads = []
+    for ckpt in (False, True):
+        cfg = SignLLMConfig(llm_name="tiny", input_type="shubert_streams", shubert_checkpoint=str(tmp_path / "ck.pt"),
+                            shubert_trainable=True, shubert_grad_ckpt=ckpt, enc_layers=0, dropout=0.0,
+                            prompt="ASL:", use_lora=False, projector="linear", projector_norm=True)
+        torch.manual_seed(1)
+        model = SignLLM(cfg, llm=tiny_llm("qwen3"), tokenizer=CharTokenizer(False))
+        model.eval()                                     # no dropout: the two runs must match exactly
+        assert all(p.requires_grad for p in model.shubert.parameters())
+        assert any(k.startswith("shubert.") for k in model.trainable_state_dict())
+        h = model.encode_streams(streams, pad)
+        h.float().pow(2).mean().backward()
+        grads.append({n: p.grad.clone() for n, p in model.shubert.named_parameters() if p.grad is not None})
+        # separation: changing the left hand changes only the left-hand tokens
+        with torch.no_grad():
+            h2 = model.encode_streams({**streams, "left": torch.randn(1, T, 384)}, pad)
+        changed = [(h[:, s * T:(s + 1) * T] - h2[:, s * T:(s + 1) * T]).abs().max().item() > 1e-6 for s in range(5)]
+        assert changed == [False, True, False, False, False]
+    assert grads[0] and set(grads[0]) == set(grads[1])
+    for n in grads[0]:
+        assert torch.allclose(grads[0][n], grads[1][n], atol=1e-6, rtol=1e-5), n
+    # trainable SHuBERT follows train / eval mode (its dropout); frozen SHuBERT always stays in eval mode
+    model.train()
+    assert model.shubert.model.training
+    cfg.shubert_trainable = False
+    frozen = SignLLM(cfg, llm=tiny_llm("qwen3"), tokenizer=CharTokenizer(False)).train()
+    assert not frozen.shubert.model.training and not any(p.requires_grad for p in frozen.shubert.parameters())
+
+
+def test_train_with_shubert_fine_tuning(tmp_path, monkeypatch, capsys):
+    from llm_slt.train import main
+    args = _setup(tmp_path, monkeypatch)
+    feat = tmp_path / "feat"
+    for f in feat.glob("*.npz"):
+        f.unlink()
+    for i in range(6):
+        _write_shubert_inputs(str(feat), f"c{i}", 8 + 3 * i, i)
+    for m in ("train.jsonl", "valid.jsonl"):
+        cache = tmp_path / (m + ".feature_frames.json")
+        if cache.exists():
+            cache.unlink()
+    m0 = _their_shubert_checkpoint(tmp_path / "ck.pt")
+    args[args.index("--input-type") + 1] = "shubert_streams"
+    args[args.index("--enc-layers") + 1] = "0"
+    main(args + ["--shubert-checkpoint", str(tmp_path / "ck.pt"), "--shubert-trainable", "--shubert-lr", "1e-3",
+                 "--projector", "linear", "--projector-norm", "--max-tokens", "400", "--epochs", "1",
+                 "--progress-seconds", "0", "--gradient-checkpointing"])
+    out = capsys.readouterr().out
+    assert "SHuBERT" in out and "at lr 0.001" in out
+    sd = torch.load(tmp_path / "run" / "checkpoint_last.pt")
+    sh = {k[len("shubert.model."):]: v for k, v in sd.items() if k.startswith("shubert.model.")}
+    assert sh, "SHuBERT weights are saved with the run"
+    before = m0.state_dict()
+    assert any(not torch.equal(v, before[k]) for k, v in sh.items()), "SHuBERT was updated"

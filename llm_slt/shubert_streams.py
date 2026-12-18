@@ -40,26 +40,33 @@ def load_their_model(checkpoint_path: str):
 
 
 class ShubertPerStream(nn.Module):
-    """Frozen SHuBERT (their model); forward() runs it with only one slot visible."""
+    """SHuBERT (their model); forward() runs it with only one slot visible.
+    trainable=False: frozen, always in eval mode. trainable=True: fine-tuned with the rest of the model (as SHuBERT
+    for translation, Sec. 4.2), with its own dropout in training mode (SHubertConfig defaults, as their loading)."""
 
-    def __init__(self, checkpoint_path: str = "", model: Optional[nn.Module] = None):
+    def __init__(self, checkpoint_path: str = "", model: Optional[nn.Module] = None, trainable: bool = False):
         super().__init__()
         self.model = model if model is not None else load_their_model(checkpoint_path)
+        self.trainable = trainable
         for p in self.model.parameters():
-            p.requires_grad_(False)
+            p.requires_grad_(trainable)
         self.model.eval()
         self.num_layers = len(self.model.encoder.layers)
 
-    def train(self, mode: bool = True):          # always eval: frozen, no dropout / layerdrop
+    def train(self, mode: bool = True):
         super().train(mode)
-        self.model.eval()
+        if not self.trainable:                    # frozen: always eval (no dropout)
+            self.model.eval()
         return self
 
-    @torch.no_grad()
     def forward(self, x: torch.Tensor, slot: str, pad_mask: Optional[torch.Tensor] = None,
                 visible_only: bool = True) -> torch.Tensor:
         """x: (B, T, dim of `slot`) the real stream; pad_mask (B, T) True = padding.
         Returns (layers, B, T, 768)."""
+        with torch.set_grad_enabled(self.trainable and torch.is_grad_enabled()):
+            return self._run(x, slot, pad_mask, visible_only)
+
+    def _run(self, x, slot, pad_mask, visible_only):
         B, T, _ = x.shape
         dev = x.device
         source = []

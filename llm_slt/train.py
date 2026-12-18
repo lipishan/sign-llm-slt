@@ -56,6 +56,9 @@ def parse_args(argv=None):
                    help="RMSNorm on the projector output, scale starting at the LLM's mean word-embedding norm")
     m.add_argument("--shubert-checkpoint", default="",
                    help="--input-type shubert_streams: SHuBERT's checkpoint (needs their fairseq on PYTHONPATH)")
+    m.add_argument("--shubert-trainable", action="store_true",
+                   help="shubert_streams: fine-tune SHuBERT (one shared model, run once per stream) at --shubert-lr")
+    m.add_argument("--shubert-lr", type=float, default=5e-5, help="SHuBERT's learning rate (paper: 5e-5)")
     m.add_argument("--shubert-face", choices=["split", "full"], default="split",
                    help="shubert_streams: split = upper face and mouth each in SHuBERT's face slot (5 streams); "
                         "full = SHuBERT's full-face features (4 streams)")
@@ -147,7 +150,9 @@ def main(argv=None):
                         split_face=args.split_face, input_type=args.input_type, body_source=args.body_source,
                         shubert_layers=args.shubert_layers, projector=args.projector,
                         projector_norm=args.projector_norm,
-                        shubert_checkpoint=args.shubert_checkpoint, shubert_face=args.shubert_face,
+                        shubert_checkpoint=args.shubert_checkpoint,
+                        shubert_trainable=args.shubert_trainable,
+                        shubert_grad_ckpt=bool(args.gradient_checkpointing), shubert_face=args.shubert_face,
                         enc_dim=args.enc_dim, enc_layers=args.enc_layers, enc_heads=args.enc_heads,
                         enc_ffn=args.enc_ffn, dropout=args.dropout, prompt=args.prompt,
                         lora_r=args.lora_r, lora_alpha=args.lora_alpha, full_finetune=args.full_finetune,
@@ -186,8 +191,11 @@ def main(argv=None):
     train_dl = DataLoader(train_ds, batch_sampler=sampler, collate_fn=col, num_workers=args.num_workers)
 
     llm_params = [p for n, p in model.named_parameters() if p.requires_grad and n.startswith("llm.")]
-    other = [p for n, p in model.named_parameters() if p.requires_grad and not n.startswith("llm.")]
-    groups = [{"params": other, "lr": args.lr}] + ([{"params": llm_params, "lr": args.lora_lr}] if llm_params else [])
+    shub_params = [p for n, p in model.named_parameters() if p.requires_grad and n.startswith("shubert.")]
+    other = [p for n, p in model.named_parameters()
+             if p.requires_grad and not n.startswith("llm.") and not n.startswith("shubert.")]
+    groups = ([{"params": other, "lr": args.lr}] + ([{"params": llm_params, "lr": args.lora_lr}] if llm_params else [])
+              + ([{"params": shub_params, "lr": args.shubert_lr}] if shub_params else []))
     opt = torch.optim.AdamW(groups, weight_decay=args.weight_decay)
     total = math.ceil(len(sampler) / args.grad_accum) * args.epochs
 
@@ -202,13 +210,15 @@ def main(argv=None):
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda)
 
     n_llm = sum(p.numel() for p in llm_params)
-    print(f"trainable parameters: {(n_llm + sum(p.numel() for p in other)) / 1e6:.1f}M "
+    n_shub = sum(p.numel() for p in shub_params)
+    print(f"trainable parameters: {(n_llm + n_shub + sum(p.numel() for p in other)) / 1e6:.1f}M "
           f"({'full LLM' if args.full_finetune else 'LLM frozen, no LoRA (alignment stage)' if args.align_stage else 'LoRA'} {n_llm / 1e6:.1f}M, encoders/projectors/stream types "
-          f"{sum(p.numel() for p in other) / 1e6:.1f}M)", flush=True)
+          f"{sum(p.numel() for p in other) / 1e6:.1f}M"
+          + (f", SHuBERT {n_shub / 1e6:.1f}M at lr {args.shubert_lr:g}" if n_shub else "") + ")", flush=True)
     autocast = torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda")
 
     if args.timing_run:
-        return timing_run(args, model, train_ds, sampler, sizes, col, opt, autocast, device, llm_params + other)
+        return timing_run(args, model, train_ds, sampler, sizes, col, opt, autocast, device, llm_params + other + shub_params)
 
     log = open(os.path.join(args.save_dir, "train_log.jsonl"), "a")
     best_bleu, best_loss, step, t0 = -1.0, float("inf"), 0, time.time()
@@ -294,7 +304,7 @@ def main(argv=None):
             (out["loss"] / args.grad_accum).backward()
             ep_tokens += int(batch["lengths"].sum()) * len(model.stream_names) + out["ntokens"]
             if (i + 1) % args.grad_accum == 0 or i + 1 == n_batches:
-                torch.nn.utils.clip_grad_norm_(llm_params + other, args.clip_norm)
+                torch.nn.utils.clip_grad_norm_(llm_params + other + shub_params, args.clip_norm)
                 opt.step(); sched.step(); opt.zero_grad(set_to_none=True)
                 step += 1
                 if step % args.log_every == 0:
@@ -372,7 +382,7 @@ RESUME_MAY_DIFFER = {"resume", "num_workers", "progress_seconds", "log_every", "
                      "timing_run", "save_every_steps", "eval_max_samples", "eval_bleu_every",
                      "eval_bleu_epochs", "best_metric", "eval_max_new_tokens", "patience"}
 # settings added after some runs started: a run saved without them used these values
-ADDED_LATER = {"lr_scheduler": "cosine", "patience": 0}   # validation size: no effect on training
+ADDED_LATER = {"lr_scheduler": "cosine", "patience": 0, "shubert_trainable": False, "shubert_lr": 5e-5}   # validation size: no effect on training
 
 
 def check_resume_args(args):

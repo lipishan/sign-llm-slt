@@ -14,7 +14,7 @@
 #              during training; default: the LLM's own, 2048 for Qwen3);
 #          PROJ_NORM=1 (RMSNorm on projector output at word-embedding scale);
 #          INPUT_TYPE=shubert_streams SHUBERT_CKPT=shubert_weights/checkpoint_836_400000.pt ENC_LAYERS=0
-#              PROJECTOR=linear PROJ_NORM=1 [SHUBERT_FACE=split|full] (each stream through SHuBERT's own
+#              PROJECTOR=linear PROJ_NORM=1 [SHUBERT_FACE=split|full] [SHUBERT_TRAIN=1 SHUBERT_LR=5e-5: fine-tune it] (each stream through SHuBERT's own
 #              pretrained model alone, others hidden by its placeholder; frozen). Needs the Python 3.10 env
 #              and SHUBERT_FAIRSEQ=<SHuBERT repo>/fairseq (added to PYTHONPATH);
 #          ALIGN=1 (alignment stage: LLM frozen, no LoRA; then a LoRA run with INIT_FROM=<its checkpoint_last.pt>);
@@ -36,6 +36,7 @@ FT_ARGS=${FULL_FT:+--full-finetune}
 ALIGN_ARGS=${ALIGN:+--align-stage}
 PNORM_ARGS=${PROJ_NORM:+--projector-norm}
 SHUB_ARGS=${SHUBERT_CKPT:+--shubert-checkpoint ${SHUBERT_CKPT} --shubert-face ${SHUBERT_FACE:-split}}
+SHUB_TRAIN_ARGS=${SHUBERT_TRAIN:+--shubert-trainable --shubert-lr ${SHUBERT_LR:-5e-5}}
 if [ -n "${SHUBERT_CKPT}" ]; then
     export PYTHONPATH="${SHUBERT_FAIRSEQ:?set SHUBERT_FAIRSEQ=<SHuBERT repo>/fairseq}${PYTHONPATH:+:${PYTHONPATH}}"
 fi
@@ -62,5 +63,5 @@ CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0} python -m llm_slt.train \
     --eval-bleu-epochs ${EVAL_BLEU_EPOCHS:-} --best-metric ${BEST_METRIC:-bleu} \
     ${EVAL_MAX_NEW_TOKENS:+--eval-max-new-tokens ${EVAL_MAX_NEW_TOKENS}} \
     --save-every-steps ${SAVE_EVERY:-2000} \
-    ${GC_ARGS} ${FT_ARGS} ${ALIGN_ARGS} ${PNORM_ARGS} ${SHUB_ARGS} ${INIT_ARGS} ${TIMING_ARGS} ${RESUME_ARGS} \
+    ${GC_ARGS} ${FT_ARGS} ${ALIGN_ARGS} ${PNORM_ARGS} ${SHUB_ARGS} ${SHUB_TRAIN_ARGS} ${INIT_ARGS} ${TIMING_ARGS} ${RESUME_ARGS} \
     --save-dir ${SAVE_DIR} 2>&1 | tee -a ${SAVE_DIR}.log
