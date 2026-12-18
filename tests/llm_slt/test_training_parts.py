@@ -679,3 +679,24 @@ def test_train_with_shubert_fine_tuning(tmp_path, monkeypatch, capsys):
     assert sh, "SHuBERT weights are saved with the run"
     before = m0.state_dict()
     assert any(not torch.equal(v, before[k]) for k, v in sh.items()), "SHuBERT was updated"
+
+
+def test_patience_with_validation_every_n_steps(tmp_path, monkeypatch, capsys):
+    from llm_slt.train import main
+    args = _setup(tmp_path, monkeypatch)
+    main(args + ["--max-tokens", "400", "--epochs", "10", "--eval-every", "1", "--best-metric", "loss",
+                 "--patience", "2", "--lr", "0.0", "--lora-lr", "0.0", "--progress-seconds", "0"])
+    out = capsys.readouterr().out
+    val = [json.loads(l) for l in (tmp_path / "run" / "train_log.jsonl").read_text().splitlines() if '"tag"' in l]
+    assert [r["tag"] for r in val] == ["step1", "step2", "step3"]      # lr 0: no improvement after the first
+    assert "early stop at step 3" in out and (tmp_path / "run" / "checkpoint_resume.pt").exists()
+
+
+def test_no_bleu_during_training(tmp_path, monkeypatch):
+    from llm_slt.train import main
+    args = _setup(tmp_path, monkeypatch)
+    main(args + ["--max-tokens", "400", "--epochs", "2", "--eval-every", "2", "--eval-bleu-every", "0",
+                 "--best-metric", "loss", "--progress-seconds", "0"])
+    val = [json.loads(l) for l in (tmp_path / "run" / "train_log.jsonl").read_text().splitlines() if '"tag"' in l]
+    assert val and all("bleu" not in r and "nll_loss" in r for r in val)
+    assert (tmp_path / "run" / "checkpoint_best.pt").exists()

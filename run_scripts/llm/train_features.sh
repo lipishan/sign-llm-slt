@@ -9,6 +9,7 @@
 # Options: FUSION=block_diagonal (Option A) | full (Option C); STREAM_ATTN=bidirectional | causal;
 #          LLM=...; GRAD_CKPT=1 (gradient checkpointing); FULL_FT=1 (full fine-tuning ablation);
 #          fairseq recipe: LR_SCHED=inverse_sqrt PATIENCE=<N> BEST_METRIC=loss (EPOCHS = upper limit);
+#          EVAL_EVERY=<steps>: validate every N steps instead of at each epoch end (patience counts validations);
 #          Validation: BEST_METRIC=loss|bleu, EVAL_BLEU_EPOCHS="3 5" (BLEU only after these epochs; the
 #              validation loss runs every epoch), EVAL_MAX_NEW_TOKENS (generation limit for validation BLEU
 #              during training; default: the LLM's own, 2048 for Qwen3);
@@ -56,7 +57,7 @@ CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0} python -m llm_slt.train \
     --llm ${LLM} --fusion ${FUSION} --stream-attn ${STREAM_ATTN} \
     --enc-dim 1024 --enc-layers ${ENC_LAYERS:-6} --enc-heads 8 --enc-ffn 2048 --dropout 0.1 --projector ${PROJECTOR:-mlp} \
     --max-tokens ${MAX_TOKENS} --grad-accum ${GRAD_ACCUM:-1} \
-    --epochs ${EPOCHS:-10} --warmup-steps ${WARMUP:-1000} --lr-scheduler ${LR_SCHED:-cosine} --patience ${PATIENCE:-0} --eval-every 0 \
+    --epochs ${EPOCHS:-10} --warmup-steps ${WARMUP:-1000} --lr-scheduler ${LR_SCHED:-cosine} --patience ${PATIENCE:-0} --eval-every ${EVAL_EVERY:-0} \
     --lr 3e-4 --lora-lr 2e-4 --lora-r 16 --lora-alpha 32 \
     --label-smoothing ${LABEL_SMOOTHING:-0.1} \
     --eval-beam 1 --eval-max-samples 0 --eval-bleu-every ${EVAL_BLEU_EVERY:-1} \

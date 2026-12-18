@@ -114,7 +114,8 @@ def parse_args(argv=None):
     e.add_argument("--best-metric", choices=["bleu", "loss"], default="bleu",
                    help="checkpoint_best.pt: highest validation BLEU, or lowest validation nll_loss (fairseq default)")
     e.add_argument("--eval-bleu-every", type=int, default=1,
-                   help="BLEU (generation) at every Nth validation and the last; validation loss is computed every time")
+                   help="BLEU (generation) at every Nth validation and the last (0 = never during training); "
+                        "validation loss is computed every time")
     e.add_argument("--eval-max-samples", type=int, default=0, help="0 = the whole validation set")
     e.add_argument("--eval-max-new-tokens", type=int, default=None,
                    help="default: the LLM's own generation setting (Qwen3: 2048)")
@@ -255,6 +256,8 @@ def main(argv=None):
                                progress_seconds=args.progress_seconds, label=f"validation loss {tag}")
         if args.eval_bleu_epochs:
             do_bleu = epoch_no in args.eval_bleu_epochs
+        elif args.eval_bleu_every == 0:                  # no BLEU during training (final evaluation separately)
+            do_bleu = False
         else:
             do_bleu = last or args.eval_bleu_every <= 1 or n_valid[0] % args.eval_bleu_every == 0
         if do_bleu:
