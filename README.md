@@ -54,6 +54,16 @@ that have a face file.
 face landmarks using the outer eye corners, so head motion stays in the body stream.
 `--no-split-face` gives the CSI layout (one 136-d face stream).
 
+## Frozen DINO feature streams (current setup)
+
+`--input-type features` reads `tools/extract_features.py` output: `left`, `right`,
+`upper_face`, `mouth` (384-d, SHuBERT's frozen face/hand DINOv2) plus a body stream
+(`--body-source body_posture`, 14-d, in the same files; or `smplx`, 66-d, with
+`--smplx-root`, aligned to the feature frames by time). `--enc-layers 0` uses no
+temporal stream encoder (per-frame LayerNorm + Linear, then the projector).
+Two stages: YouTube-ASL captions, then OpenASL from the stage-1 weights
+(`--init-from`); see `run_scripts/llm/train_features.sh`.
+
 ## Usage
 
 ```bash

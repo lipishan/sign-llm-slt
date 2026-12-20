@@ -159,3 +159,120 @@ def load_pose(path: str, split_face: bool = False, face_norm: str = "none",
 
 def pose_path(feat_root: str, ident: str) -> str:
     return os.path.join(feat_root, ident + ".npz")
+
+
+# ---------------------------------------------------------------- frozen DINO feature streams
+# Files written by tools/extract_features.py: <feat_root>/<id>.npz with left_hand, right_hand,
+# upper_face, mouth (T, 384) from SHuBERT's frozen DINOv2 models, body_posture (T, 14),
+# frame_index (T,) and num_frames_total.
+DINO_DIM = 384
+BODY_DIMS = {"smplx": 66, "body_posture": 14}
+FEATURE_KEYS = {"left": "left_hand", "right": "right_hand", "upper_face": "upper_face", "mouth": "mouth"}
+
+
+def feature_stream_specs(body_source: str = "body_posture") -> List[StreamSpec]:
+    """body (SMPL-X 66 or SHuBERT body_posture 14) + four 384-d DINO streams."""
+    if body_source not in BODY_DIMS:
+        raise ValueError(f"body_source must be one of {list(BODY_DIMS)}")
+    return [StreamSpec("body", BODY_DIMS[body_source])] + [StreamSpec(n, DINO_DIM) for n in FEATURE_KEYS]
+
+
+def load_smplx_body(path: str, smooth: bool = True) -> np.ndarray:
+    """(T, 66) root + body pose from an SMPL-X .npz (OSX / OpenASL key names), smoothed as in CSI."""
+    pose = np.load(path, allow_pickle=True)
+    root = _get(pose, "root_pose", "global_orient")
+    T = root.shape[0]
+    body = np.concatenate([_frames(root, T), _frames(_get(pose, "body_pose"), T)], axis=-1).astype(np.float32)
+    return smooth_sequence(body) if smooth else body
+
+
+def align_to_frames(x: np.ndarray, frame_index: np.ndarray, num_frames_total: int) -> np.ndarray:
+    """Pick rows of x (one per frame of some extraction of the same clip) at the times of the
+    feature frames. Equal frame counts -> the same frames; different counts (e.g. another
+    frame rate) -> the row at the same relative time in the clip."""
+    n = len(x)
+    if n == num_frames_total:
+        idx = np.asarray(frame_index)
+    else:
+        idx = np.rint(np.asarray(frame_index) * (n - 1) / max(1, num_frames_total - 1)).astype(int)
+    return x[np.clip(idx, 0, n - 1)]
+
+
+def feature_path(feat_root: str, ident: str) -> str:
+    return os.path.join(feat_root, ident + ".npz")
+
+
+def load_features(feat_file: str, body_source: str = "body_posture", smplx_file: str | None = None,
+                  smooth_body: bool = True) -> Dict[str, torch.Tensor]:
+    """One clip -> {body, left, right, upper_face, mouth: FloatTensor (T, D)}."""
+    z = np.load(feat_file)
+    out = {name: torch.from_numpy(z[key].astype(np.float32)) for name, key in FEATURE_KEYS.items()}
+    if body_source == "body_posture":
+        body = z["body_posture"].astype(np.float32)
+        body[body <= -9000] = 0.0                       # SHuBERT's -9999 = no pose detected yet
+    elif body_source == "smplx":
+        if smplx_file is None:
+            raise ValueError("body_source='smplx' needs smplx_file")
+        body = align_to_frames(load_smplx_body(smplx_file, smooth_body), z["frame_index"], int(z["num_frames_total"]))
+    else:
+        raise ValueError(f"unknown body_source={body_source}")
+    out["body"] = torch.from_numpy(np.ascontiguousarray(body, dtype=np.float32))
+    return {k: out[k] for k in ["body", *FEATURE_KEYS]}
+
+
+# ---------------------------------------------------------------- SHuBERT outputs (diagnostic baseline)
+# Files written by tools/shubert_inference.py: <root>/<id>.npy, (layers, T, 768) float32/16, all layers.
+# One input stream; the model takes a learned weighted sum over the layers, as SHuBERT does for translation
+# ("a learned weighted sum of features from all SHuBERT layers", Gueuwou et al., Sec. 4.2).
+SHUBERT_DIM = 768
+
+
+def shubert_stream_specs() -> List[StreamSpec]:
+    return [StreamSpec("shubert", SHUBERT_DIM)]
+
+
+def shubert_path(root: str, ident: str) -> str:
+    return os.path.join(root, ident + ".npy")
+
+
+def npy_shape(path: str) -> tuple:
+    """Shape of a .npy file from its header (no data loaded)."""
+    with open(path, "rb") as f:
+        version = np.lib.format.read_magic(f)
+        read = np.lib.format.read_array_header_1_0 if version == (1, 0) else np.lib.format.read_array_header_2_0
+        shape, _, _ = read(f)
+    return tuple(shape)
+
+
+def load_shubert(path: str) -> Dict[str, torch.Tensor]:
+    """One clip -> {"shubert": FloatTensor (T, layers * 768)}: frames first, layers flattened per frame,
+    so the usual padding code applies; the model unflattens them."""
+    x = np.load(path).astype(np.float32)               # (L, T, D)
+    L, T, D = x.shape
+    return {"shubert": torch.from_numpy(np.ascontiguousarray(x.transpose(1, 0, 2).reshape(T, L * D)))}
+
+
+# ---------------------------------------------------------------- per-stream SHuBERT (option (a), 2026-12-09)
+# Each stream goes through SHuBERT's pretrained transformer alone, with the other three SHuBERT slots
+# hidden by SHuBERT's own placeholder vector (llm_slt/shubert_streams.py, their code). Stream name -> (SHuBERT slot,
+# key in our .npz). "split": upper face and mouth crops each in the face slot (our 5 streams);
+# "full": SHuBERT's full-face features (4 streams). Inputs are passed exactly as SHuBERT's inference
+# gets them (body_posture unchanged, including its -9999 values).
+SHUBERT_STREAM_SLOTS = {
+    "split": {"body": ("body_posture", "body_posture"), "left": ("left_hand", "left_hand"),
+              "right": ("right_hand", "right_hand"), "upper_face": ("face", "upper_face"),
+              "mouth": ("face", "mouth")},
+    "full": {"body": ("body_posture", "body_posture"), "left": ("left_hand", "left_hand"),
+             "right": ("right_hand", "right_hand"), "face": ("face", "face")},
+}
+
+
+def shubert_per_stream_specs(face_mode: str = "split") -> List[StreamSpec]:
+    return [StreamSpec(name, SHUBERT_DIM) for name in SHUBERT_STREAM_SLOTS[face_mode]]
+
+
+def load_shubert_stream_inputs(feat_file: str, face_mode: str = "split") -> Dict[str, torch.Tensor]:
+    """One clip -> {stream: FloatTensor (T, input dim of its SHuBERT slot)}, values unchanged."""
+    z = np.load(feat_file)
+    return {name: torch.from_numpy(np.ascontiguousarray(z[key], dtype=np.float32))
+            for name, (_, key) in SHUBERT_STREAM_SLOTS[face_mode].items()}

@@ -21,6 +21,8 @@ class CharTokenizer:
             self.bos_token_id = None
 
     def __call__(self, text, add_special_tokens=False):
+        if isinstance(text, list):
+            return {"input_ids": [[3 + (ord(c) % 90) for c in t] for t in text]}
         return {"input_ids": [3 + (ord(c) % 90) for c in text]}
 
     def decode(self, ids, skip_special_tokens=True):
@@ -45,7 +47,7 @@ def tiny_llm(kind):
 
 def make_model(kind="qwen2", fusion="block_diagonal", bos=True, use_lora=False):
     cfg = SignLLMConfig(llm_name="tiny", fusion=fusion, split_face=True, enc_dim=32, enc_layers=1,
-                        enc_heads=2, enc_ffn=64, dropout=0.0, max_frames=64, prompt="ASL:",
+                        enc_heads=2, enc_ffn=64, dropout=0.0, prompt="ASL:",
                         use_lora=use_lora, lora_r=8, lora_alpha=16)
     torch.manual_seed(0)
     return SignLLM(cfg, llm=tiny_llm(kind), tokenizer=CharTokenizer(bos)).eval()
