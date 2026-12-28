@@ -22,7 +22,7 @@
 #          LABEL_SMOOTHING=0.1 (ablation: 0, 0.2)
 # Diagnostics: INPUT_TYPE=shubert FEAT_ROOT=<SHuBERT output folder> ENC_LAYERS=0 PROJECTOR=linear (SHuBERT-feature baseline);
 #          DATA=<subset folder from tools/make_subset_manifest.py> (overfitting check);
-#          WARMUP (default 1000), EVAL_BLEU_EVERY (BLEU at every Nth validation; default 1)
+#          LR / LORA_LR (defaults 3e-4 / 2e-4: new parts / LoRA), WARMUP (default 1000), EVAL_BLEU_EVERY (BLEU at every Nth validation; default 1)
 set -x -e -u -o pipefail
 
 STAGE=${STAGE:?set STAGE=1 (YouTube-ASL) or 2 (OpenASL)}
@@ -58,7 +58,7 @@ CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0} python -m llm_slt.train \
     --enc-dim 1024 --enc-layers ${ENC_LAYERS:-6} --enc-heads 8 --enc-ffn 2048 --dropout 0.1 --projector ${PROJECTOR:-mlp} \
     --max-tokens ${MAX_TOKENS} --grad-accum ${GRAD_ACCUM:-1} \
     --epochs ${EPOCHS:-10} --warmup-steps ${WARMUP:-1000} --lr-scheduler ${LR_SCHED:-cosine} --patience ${PATIENCE:-0} --eval-every ${EVAL_EVERY:-0} \
-    --lr 3e-4 --lora-lr 2e-4 --lora-r 16 --lora-alpha 32 \
+    --lr ${LR:-3e-4} --lora-lr ${LORA_LR:-2e-4} --lora-r 16 --lora-alpha 32 \
     --label-smoothing ${LABEL_SMOOTHING:-0.1} \
     --eval-beam 1 --eval-max-samples 0 --eval-bleu-every ${EVAL_BLEU_EVERY:-1} \
     --eval-bleu-epochs ${EVAL_BLEU_EPOCHS:-} --best-metric ${BEST_METRIC:-bleu} \
