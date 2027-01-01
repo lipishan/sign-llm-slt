@@ -184,8 +184,16 @@ class SignLLM(nn.Module):
                     new["video"] = checkpoint(all_streams, x, self.layer_weights[0], use_reentrant=False)
                 else:
                     new["video"] = all_streams(x, self.layer_weights[0])
+            ov = getattr(self, "stream_override", None)
             for s, name in enumerate(self.stream_names if self.cfg.shubert_face != "joint" else []):
                 slot = self.shubert_slots[name]
+                if ov and ov["stream"] == name and ov["kind"] == "hidden":     # I1 control: placeholder only
+                    self.shubert.hide_all = True
+                    try:
+                        new[name] = one_stream(streams[name], self.layer_weights[s], slot)
+                    finally:
+                        self.shubert.hide_all = False
+                    continue
                 if self.cfg.shubert_trainable and self.cfg.shubert_grad_ckpt and torch.is_grad_enabled():
                     from torch.utils.checkpoint import checkpoint
                     new[name] = checkpoint(one_stream, streams[name], self.layer_weights[s], slot,
@@ -193,9 +201,15 @@ class SignLLM(nn.Module):
                 else:
                     new[name] = one_stream(streams[name], self.layer_weights[s], slot)
             streams = new
+        ov = getattr(self, "stream_override", None)   # I1 stream ablation at the LLM input (site c)
         for s, name in enumerate(self.stream_names):
             h = self.encoders[name](streams[name], pad_mask)
             h = self.projectors[name](h) + self.stream_type.weight[s]
+            if ov and ov["stream"] == name:
+                if ov["kind"] == "zero":
+                    h = torch.zeros_like(h)
+                elif ov["kind"] == "mean":                 # the stream's mean LLM-input token (training set)
+                    h = ov["mean"].to(h.device, h.dtype).expand_as(h).clone()
             out.append(h)
         return torch.cat(out, dim=1).to(self.llm_dtype)
 

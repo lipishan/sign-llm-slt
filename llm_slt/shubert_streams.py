@@ -75,7 +75,8 @@ class ShubertPerStream(nn.Module):
             s.update({"label_" + k: torch.zeros(T, 1, device=dev) for k in SLOTS})
             source.append(s)
         hide = torch.ones(B, T, len(SLOTS), dtype=torch.bool, device=dev)
-        hide[:, :, SLOTS.index(slot)] = False
+        if not getattr(self, "hide_all", False):  # hide_all: every slot = placeholder (all-hidden control)
+            hide[:, :, SLOTS.index(slot)] = False
         pm = pad_mask if pad_mask is not None and pad_mask.any() else None
         if visible_only:
             r = self.model.forward(source, pm, mask=True, features_only=True, mask_indices=hide)

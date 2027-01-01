@@ -758,3 +758,96 @@ def test_train_shubert_joint_control(tmp_path, monkeypatch):
     cfg = json.loads((tmp_path / "run" / "config.json").read_text())
     assert cfg["shubert_face"] == "joint"
     assert any(k.startswith("shubert.") for k in torch.load(tmp_path / "run" / "checkpoint_last.pt"))
+
+
+def _shubert_streams_run(tmp_path, monkeypatch, captions=None):
+    """Train a tiny shubert_streams model; captions (id -> text) rewrite the manifests first."""
+    from llm_slt.train import main
+    args = _setup(tmp_path, monkeypatch)
+    feat = tmp_path / "feat"
+    for f in feat.glob("*.npz"):
+        f.unlink()
+    for i in range(6):
+        _write_shubert_inputs(str(feat), f"vid{i:08d}-c{i}", 8 + 3 * i, i)
+    rows = [{"id": f"vid{i:08d}-c{i}", "text": (captions or {}).get(i, "hello there")} for i in range(6)]
+    for split in ("train", "valid"):
+        (tmp_path / f"{split}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+        cache = tmp_path / (split + ".jsonl.feature_frames.json")
+        if cache.exists():
+            cache.unlink()
+    _their_shubert_checkpoint(tmp_path / "ck.pt")
+    args[args.index("--input-type") + 1] = "shubert_streams"
+    args[args.index("--enc-layers") + 1] = "0"
+    main(args + ["--shubert-checkpoint", str(tmp_path / "ck.pt"), "--shubert-trainable", "--projector", "linear",
+                 "--projector-norm", "--max-tokens", "400", "--epochs", "1", "--progress-seconds", "0"])
+    return tmp_path / "run"
+
+
+def test_stream_ablation_kinds(tmp_path, monkeypatch):
+    from llm_slt.data import collate
+    from llm_slt.evaluate import load_weights
+    from llm_slt.train import make_dataset
+    run = _shubert_streams_run(tmp_path, monkeypatch)
+    cfg = SignLLMConfig.load(str(run / "config.json"))
+    model = SignLLM(cfg)
+    model.load_trainable_state_dict(load_weights(str(run / "checkpoint_last.pt")))
+    model.eval()
+    ds = make_dataset(json.loads((run / "train_args.json").read_text()), str(tmp_path / "valid.jsonl"))
+    b = collate([ds[2]], ds.stream_names)
+    T = int(b["lengths"][0])
+    with torch.no_grad():
+        base = model.encode_streams(b["streams"], b["pad_mask"])
+        for kind in ("zero", "mean", "hidden"):
+            mean = torch.randn(base.shape[-1])
+            model.stream_override = {"stream": "upper_face", "kind": kind, "mean": mean}
+            h = model.encode_streams(b["streams"], b["pad_mask"])
+            other = {**b["streams"], "upper_face": torch.randn_like(b["streams"]["upper_face"])}
+            h_other = model.encode_streams(other, b["pad_mask"])
+            model.stream_override = None
+            s = model.stream_names.index("upper_face")
+            for k in range(5):
+                blk = slice(k * T, (k + 1) * T)
+                if k != s:
+                    assert torch.equal(h[:, blk], base[:, blk]), (kind, k)      # other streams untouched
+            ab = h[:, s * T:(s + 1) * T].float()
+            if kind == "zero":
+                assert ab.abs().max() == 0
+            elif kind == "mean":
+                assert torch.allclose(ab, mean.to(ab.dtype).expand_as(ab), atol=1e-3)
+            else:                      # hidden: placeholder only, independent of the stream's own input
+                assert torch.allclose(ab, h_other[:, s * T:(s + 1) * T].float(), atol=1e-5)
+                assert not torch.allclose(ab, base[:, s * T:(s + 1) * T].float(), atol=1e-5)
+
+
+def test_stream_ablation_tool(tmp_path, monkeypatch, capsys):
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "tools"))
+    import stream_ablation
+    caps = {0: "is it ok?", 1: "i do not know", 2: "yes", 3: "where is it?", 4: "no way", 5: "hello there"}
+    run = _shubert_streams_run(tmp_path, monkeypatch, caps)
+    out = tmp_path / "i1"
+    stream_ablation.main(["--ckpt-dir", str(run), "--checkpoint", "checkpoint_last.pt",
+                          "--test-manifest", str(tmp_path / "valid.jsonl"),
+                          "--train-manifest", str(tmp_path / "train.jsonl"), "--feat-root", str(tmp_path / "feat"),
+                          "--streams", "upper_face", "mouth", "--max-tokens", "400", "--progress-seconds", "0",
+                          "--out-dir", str(out)])
+    summ = json.loads((out / "summary.json").read_text())
+    assert summ["subsets"] == {"all": 6, "question": 2, "negation": 2}
+    conds = [r["condition"] for r in summ["results"]]
+    assert conds == ["baseline"] + [f"{s}_{k}" for s in ("upper_face", "mouth") for k in ("zero", "mean", "resample", "hidden")]
+    assert all("d_nll" in r["all"] for r in summ["results"][1:])
+    # resumable: a second run reuses every condition
+    stream_ablation.main(["--ckpt-dir", str(run), "--checkpoint", "checkpoint_last.pt",
+                          "--test-manifest", str(tmp_path / "valid.jsonl"),
+                          "--train-manifest", str(tmp_path / "train.jsonl"), "--feat-root", str(tmp_path / "feat"),
+                          "--streams", "upper_face", "mouth", "--max-tokens", "400", "--progress-seconds", "0",
+                          "--out-dir", str(out)])
+    assert capsys.readouterr().out.count("done before, skipped") == 9
+    # resample: the stream comes from a clip of another video, at this clip's length
+    from llm_slt.train import make_dataset
+    ds = make_dataset(json.loads((run / "train_args.json").read_text()), str(tmp_path / "valid.jsonl"))
+    d = stream_ablation.donors(ds, 0)
+    assert all(ds.items[i]["id"][:11] != ds.items[int(d[i])]["id"][:11] for i in range(len(ds)))
+    rs = stream_ablation.ResampledStream(ds, "mouth", d)
+    for i in range(len(ds)):
+        assert rs[i]["streams"]["mouth"].shape == ds[i]["streams"]["mouth"].shape
+        assert torch.equal(rs[i]["streams"]["left"], ds[i]["streams"]["left"])
