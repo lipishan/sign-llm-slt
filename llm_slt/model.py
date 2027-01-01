@@ -99,7 +99,8 @@ class SignLLM(nn.Module):
             from .shubert_streams import ShubertPerStream
             from .streams import SHUBERT_STREAM_SLOTS
             self.specs = shubert_per_stream_specs(cfg.shubert_face)
-            self.shubert_slots = {k: v[0] for k, v in SHUBERT_STREAM_SLOTS[cfg.shubert_face].items()}
+            self.shubert_slots = ({} if cfg.shubert_face == "joint"
+                                  else {k: v[0] for k, v in SHUBERT_STREAM_SLOTS[cfg.shubert_face].items()})
             self.shubert = ShubertPerStream(cfg.shubert_checkpoint, trainable=cfg.shubert_trainable)
             # per stream, a learned weighted sum over SHuBERT's layers (as SHuBERT for translation)
             self.layer_weights = nn.Parameter(torch.zeros(len(self.specs), self.shubert.num_layers))
@@ -165,7 +166,25 @@ class SignLLM(nn.Module):
                     layers = self.shubert(x.float(), slot, pad_mask)                # (L, B, T, 768)
                     return torch.einsum("lbtd,l->btd", layers, torch.softmax(w.float(), 0))
             new = {}
-            for s, name in enumerate(self.stream_names):
+            if self.cfg.shubert_face == "joint":            # control A: one pass, all four slots
+                from .shubert_streams import run_all_streams
+                from .streams import SHUBERT_JOINT_ORDER
+
+                def all_streams(x, w):
+                    with torch.autocast(pad_mask.device.type, enabled=False):
+                        inputs, c = {}, 0
+                        for slot, _, width in SHUBERT_JOINT_ORDER:
+                            inputs[slot] = x[..., c:c + width].float()
+                            c += width
+                        layers = run_all_streams(self.shubert, inputs, pad_mask)
+                        return torch.einsum("lbtd,l->btd", layers, torch.softmax(w.float(), 0))
+                x = streams["video"]
+                if self.cfg.shubert_trainable and self.cfg.shubert_grad_ckpt and torch.is_grad_enabled():
+                    from torch.utils.checkpoint import checkpoint
+                    new["video"] = checkpoint(all_streams, x, self.layer_weights[0], use_reentrant=False)
+                else:
+                    new["video"] = all_streams(x, self.layer_weights[0])
+            for s, name in enumerate(self.stream_names if self.cfg.shubert_face != "joint" else []):
                 slot = self.shubert_slots[name]
                 if self.cfg.shubert_trainable and self.cfg.shubert_grad_ckpt and torch.is_grad_enabled():
                     from torch.utils.checkpoint import checkpoint

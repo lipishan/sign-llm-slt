@@ -267,12 +267,23 @@ SHUBERT_STREAM_SLOTS = {
 }
 
 
+# "joint" (control A, 2027-01-01): SHuBERT's normal use, all four slots in ONE pass (full face); one LLM stream
+# "video". The four inputs are placed side by side per frame (face, left_hand, right_hand, body_posture).
+SHUBERT_JOINT_ORDER = (("face", "face", 384), ("left_hand", "left_hand", 384), ("right_hand", "right_hand", 384),
+                       ("body_posture", "body_posture", 14))          # (SHuBERT slot, npz key, width)
+
+
 def shubert_per_stream_specs(face_mode: str = "split") -> List[StreamSpec]:
+    if face_mode == "joint":
+        return [StreamSpec("video", SHUBERT_DIM)]
     return [StreamSpec(name, SHUBERT_DIM) for name in SHUBERT_STREAM_SLOTS[face_mode]]
 
 
 def load_shubert_stream_inputs(feat_file: str, face_mode: str = "split") -> Dict[str, torch.Tensor]:
     """One clip -> {stream: FloatTensor (T, input dim of its SHuBERT slot)}, values unchanged."""
     z = np.load(feat_file)
+    if face_mode == "joint":
+        parts = [np.asarray(z[key], dtype=np.float32) for _, key, _ in SHUBERT_JOINT_ORDER]
+        return {"video": torch.from_numpy(np.ascontiguousarray(np.concatenate(parts, axis=1)))}
     return {name: torch.from_numpy(np.ascontiguousarray(z[key], dtype=np.float32))
             for name, (_, key) in SHUBERT_STREAM_SLOTS[face_mode].items()}

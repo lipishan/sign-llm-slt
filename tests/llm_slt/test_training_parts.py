@@ -700,3 +700,61 @@ def test_no_bleu_during_training(tmp_path, monkeypatch):
     val = [json.loads(l) for l in (tmp_path / "run" / "train_log.jsonl").read_text().splitlines() if '"tag"' in l]
     assert val and all("bleu" not in r and "nll_loss" in r for r in val)
     assert (tmp_path / "run" / "checkpoint_best.pt").exists()
+
+
+def test_shubert_joint_control_is_shuberts_normal_use(tmp_path):
+    """Control A: all four slots in one SHuBERT pass = their extract_features (mask=False); one LLM stream."""
+    from llm_slt.data import SignFeatureDataset, collate
+    theirs = _their_shubert_checkpoint(tmp_path / "ck.pt")
+    feat = tmp_path / "feat"
+    feat.mkdir()
+    _write_shubert_inputs(str(feat), "a", 9, 0)
+    (tmp_path / "m.jsonl").write_text(json.dumps({"id": "a", "text": "hi"}) + "\n")
+    ds = SignFeatureDataset(str(tmp_path / "m.jsonl"), str(feat), shubert_face="joint")
+    assert ds.stream_names == ["video"] and ds[0]["streams"]["video"].shape == (9, 384 * 3 + 14)
+    cfg = SignLLMConfig(llm_name="tiny", input_type="shubert_streams", shubert_checkpoint=str(tmp_path / "ck.pt"),
+                        shubert_face="joint", shubert_trainable=True, enc_layers=0, dropout=0.0, prompt="ASL:",
+                        use_lora=False, projector="linear", projector_norm=True)
+    model = SignLLM(cfg, llm=tiny_llm("qwen3"), tokenizer=CharTokenizer(False)).eval()
+    assert model.stream_names == ["video"] and model.layer_weights.shape == (1, 12)
+    b = collate([ds[0]], ds.stream_names)
+    z = np.load(feat / "a.npz")
+    src = [{"face": torch.from_numpy(z["face"].astype(np.float32)),
+            "left_hand": torch.from_numpy(z["left_hand"].astype(np.float32)),
+            "right_hand": torch.from_numpy(z["right_hand"].astype(np.float32)),
+            "body_posture": torch.from_numpy(z["body_posture"].astype(np.float32)),
+            **{"label_" + k: torch.zeros(9, 1) for k in ("face", "left_hand", "right_hand", "body_posture")}}]
+    with torch.no_grad():
+        r = theirs.extract_features(src, padding_mask=None, kmeans_labels=None, mask=False)
+        ref_layers = torch.stack([lr[-1].squeeze(1) for lr in r["layer_results"]])     # (12, T, 768)
+        w = torch.softmax(model.layer_weights[0].float(), 0)
+        expect = model.projectors["video"](torch.einsum("ltd,l->td", ref_layers, w)[None]) + model.stream_type.weight[0]
+        h = model.encode_streams(b["streams"], b["pad_mask"])
+    assert h.shape == (1, 9, model.llm.config.hidden_size)
+    assert torch.allclose(h.float(), expect.float(), atol=1e-4)
+    # gradients reach SHuBERT
+    model.encode_streams(b["streams"], b["pad_mask"]).float().pow(2).mean().backward()
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in model.shubert.parameters())
+
+
+def test_train_shubert_joint_control(tmp_path, monkeypatch):
+    from llm_slt.train import main
+    args = _setup(tmp_path, monkeypatch)
+    feat = tmp_path / "feat"
+    for f in feat.glob("*.npz"):
+        f.unlink()
+    for i in range(6):
+        _write_shubert_inputs(str(feat), f"c{i}", 8 + 3 * i, i)
+    for m in ("train.jsonl", "valid.jsonl"):
+        cache = tmp_path / (m + ".feature_frames.json")
+        if cache.exists():
+            cache.unlink()
+    _their_shubert_checkpoint(tmp_path / "ck.pt")
+    args[args.index("--input-type") + 1] = "shubert_streams"
+    args[args.index("--enc-layers") + 1] = "0"
+    main(args + ["--shubert-checkpoint", str(tmp_path / "ck.pt"), "--shubert-face", "joint", "--shubert-trainable",
+                 "--projector", "linear", "--projector-norm", "--max-tokens", "400", "--epochs", "1",
+                 "--gradient-checkpointing", "--progress-seconds", "0"])
+    cfg = json.loads((tmp_path / "run" / "config.json").read_text())
+    assert cfg["shubert_face"] == "joint"
+    assert any(k.startswith("shubert.") for k in torch.load(tmp_path / "run" / "checkpoint_last.pt"))

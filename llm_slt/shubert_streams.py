@@ -82,3 +82,20 @@ class ShubertPerStream(nn.Module):
         else:                                     # all four given (used by the check against saved files)
             r = self.model.forward(source, pm, mask=False, features_only=True)
         return torch.stack([lr[-1].transpose(0, 1) for lr in r["layer_results"]])      # (L, B, T, D)
+
+
+def run_all_streams(wrap: "ShubertPerStream", inputs: dict, pad_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
+    """SHuBERT's normal use (control A): all four slots visible, one pass, their forward(mask=False).
+    inputs: {slot: (B, T, dim)}. Returns (layers, B, T, 768). Trains if wrap.trainable."""
+    with torch.set_grad_enabled(wrap.trainable and torch.is_grad_enabled()):
+        ref = inputs["face"]
+        B, T, _ = ref.shape
+        dev = ref.device
+        source = []
+        for b in range(B):
+            s = {k: inputs[k][b] for k in SLOTS}
+            s.update({"label_" + k: torch.zeros(T, 1, device=dev) for k in SLOTS})
+            source.append(s)
+        pm = pad_mask if pad_mask is not None and pad_mask.any() else None
+        r = wrap.model.forward(source, pm, mask=False, features_only=True)
+        return torch.stack([lr[-1].transpose(0, 1) for lr in r["layer_results"]])

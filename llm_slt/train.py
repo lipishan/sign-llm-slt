@@ -59,9 +59,10 @@ def parse_args(argv=None):
     m.add_argument("--shubert-trainable", action="store_true",
                    help="shubert_streams: fine-tune SHuBERT (one shared model, run once per stream) at --shubert-lr")
     m.add_argument("--shubert-lr", type=float, default=5e-5, help="SHuBERT's learning rate (paper: 5e-5)")
-    m.add_argument("--shubert-face", choices=["split", "full"], default="split",
+    m.add_argument("--shubert-face", choices=["split", "full", "joint"], default="split",
                    help="shubert_streams: split = upper face and mouth each in SHuBERT's face slot (5 streams); "
-                        "full = SHuBERT's full-face features (4 streams)")
+                        "full = SHuBERT's full-face features (4 streams); joint = control A: all four in ONE SHuBERT "
+                        "pass (its normal use), one LLM stream")
     m.add_argument("--shubert-layers", type=int, default=12, help="--input-type shubert: layers in the files")
     m.add_argument("--enc-heads", type=int, default=8)
     m.add_argument("--enc-ffn", type=int, default=2048)
