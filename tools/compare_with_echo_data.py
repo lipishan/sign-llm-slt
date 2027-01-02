@@ -1,19 +1,25 @@
 """Read-only check: do our manifests and stream files give each caption the same video as ECHO's?
 
 Control A (SHuBERT's normal one-pass use) is no better than our model, so what both share is checked first:
-the caption -> clip -> stream file chain. For clips present in both (matched by id), this compares
-  caption   ours vs ECHO's (lowercased, spaces normalized)
-  frames    frame count of our file vs ECHO's
-  values    per SHuBERT input (face, left_hand, right_hand, body_posture): same shape? max |difference|?
-and for clips whose values differ, whether our file equals ECHO's file of ANOTHER clip of the same video
-(a caption paired with its neighbour's video would give on-topic but wrong translations).
-Nothing is written except the report (--out).
+the caption -> clip -> stream file chain. ECHO's data is on another system, so each side writes a small
+fingerprint file (per clip: caption, frame count, and per SHuBERT input shape, mean, std and a few values of
+the first and last frame), and the comparison runs on the two fingerprint files. Only numpy is needed, so this
+single file can be copied to the ECHO system as it is.
 
-    conda activate signllm310
-    python tools/compare_with_echo_data.py --ours data/llm/ytasl_fixed_merged/valid.jsonl \\
-        --feat-root /mnt/pub2/features/SL/ytasl \\
-        --echo-list <ECHO>/data-bin/ytasl/lists_clean/ytasl_valid.jsonl \\
-        --echo-streams <ECHO>/data-bin/ytasl/ytasl/streams.csv --num-clips 300 --out feature_checks/echo_compare_ytasl.json
+  1. here (our system):
+     python tools/compare_with_echo_data.py ours --manifest data/llm/ytasl_fixed_merged/valid.jsonl \\
+         --feat-root /mnt/pub2/features/SL/ytasl --num-clips 300 --out feature_checks/fp_ours_ytasl.json
+  2. on the ECHO system (in the ECHO repo folder), with fp_ours_ytasl.json copied there:
+     python3 compare_with_echo_data.py echo --ours-fp fp_ours_ytasl.json \\
+         --echo-list data-bin/ytasl/lists_clean/ytasl_valid.jsonl --echo-streams data-bin/ytasl/ytasl/streams.csv \\
+         --out fp_echo_ytasl.json
+  3. here, with fp_echo_ytasl.json copied back:
+     python tools/compare_with_echo_data.py compare --ours-fp feature_checks/fp_ours_ytasl.json \\
+         --echo-fp feature_checks/fp_echo_ytasl.json
+
+Step 2 also fingerprints ECHO's other clips of the same videos, so step 3 can tell whether one of our files
+equals ECHO's file of a NEIGHBOURING clip (a caption paired with another clip's video gives on-topic but
+wrong translations).
 """
 from __future__ import annotations
 
@@ -29,137 +35,169 @@ import numpy as np
 
 KEYS = ("face", "left_hand", "right_hand", "body_posture")
 ECHO_NPY = {"face": "face", "left_hand": "hand1", "right_hand": "hand2", "body_posture": "body"}
+NVAL = 6
 
 
 def norm(t):
     return re.sub(r"\s+", " ", str(t)).strip().lower()
 
 
-def read_echo_streams(path):
-    """streams.csv -> {id: row with absolute paths} (relative paths are relative to the csv's folder)."""
-    base = os.path.dirname(os.path.abspath(path))
+def fingerprint(arrs):
+    fp = {}
+    for k in KEYS:
+        if k not in arrs:
+            fp[k] = None
+            continue
+        a = np.asarray(arrs[k], dtype=np.float64)
+        a = a.reshape(len(a), -1)
+        fp[k] = {"shape": list(a.shape), "mean": float(a.mean()), "std": float(a.std()),
+                 "first": a[0, :NVAL].tolist(), "last": a[-1, :NVAL].tolist()}
+    return fp
+
+
+def fp_same(a, b, tol):
+    for k in KEYS:
+        x, y = a.get(k), b.get(k)
+        if x is None or y is None or x["shape"] != y["shape"]:
+            return False
+        vx = np.array([x["mean"], x["std"]] + x["first"] + x["last"])
+        vy = np.array([y["mean"], y["std"]] + y["first"] + y["last"])
+        if not np.allclose(vx, vy, rtol=tol, atol=tol):
+            return False
+    return True
+
+
+def read_jsonl(path):
     out = {}
-    with open(path) as f:
-        for r in csv.DictReader(f):
-            for c in ("npz", "face", "hand1", "hand2", "body", "file"):
-                if r.get(c):
-                    r[c] = r[c] if os.path.isabs(r[c]) else os.path.join(base, r[c])
-            out[r["id"]] = r
+    for line in open(path, encoding="utf-8"):
+        if line.strip():
+            r = json.loads(line)
+            out.setdefault(r["id"], r)
     return out
+
+
+def progress(n, total, t0, state, label):
+    if time.time() - state[0] > 15 or n == total:
+        state[0] = time.time()
+        print(f"  {label}: {n}/{total} clips ({(state[0] - t0) / n:.2f} s/clip)", flush=True)
+
+
+def cmd_ours(a):
+    rows = read_jsonl(a.manifest)
+    ids = sorted(rows)
+    random.Random(a.seed).shuffle(ids)
+    ids = ids[:a.num_clips]
+    clips, t0, st = {}, time.time(), [0.0]
+    for n, i in enumerate(ids, 1):
+        r = {"text": rows[i]["text"]}
+        try:
+            with np.load(os.path.join(a.feat_root, i + ".npz")) as z:
+                r["keys"] = list(z.files)
+                r["fp"] = fingerprint({k: z[k] for k in KEYS if k in z.files})
+        except Exception as e:  # noqa: BLE001 (report and go on)
+            r["error"] = repr(e)
+        clips[i] = r
+        progress(n, len(ids), t0, st, "ours")
+    os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
+    json.dump({"side": "ours", "manifest": a.manifest, "feat_root": a.feat_root, "clips": clips},
+              open(a.out, "w"), ensure_ascii=False)
+    print(f"{len(clips)} clips fingerprinted -> {a.out} (copy this file to the ECHO system)")
 
 
 def load_echo(row):
     if row.get("npz"):
         with np.load(row["npz"]) as z:
-            return {k: np.asarray(z[k], dtype=np.float32) for k in KEYS}
-    arr = {k: np.load(row[ECHO_NPY[k]]).astype(np.float32) for k in KEYS}
-    return {k: v.reshape(len(v), -1) for k, v in arr.items()}
+            return {k: z[k] for k in KEYS}
+    return {k: np.load(row[ECHO_NPY[k]]) for k in KEYS}
 
 
-def load_ours(feat_root, i):
-    with np.load(os.path.join(feat_root, i + ".npz")) as z:
-        return {k: np.asarray(z[k], dtype=np.float32) for k in KEYS if k in z.files}, list(z.files)
+def cmd_echo(a):
+    ours = json.load(open(a.ours_fp))["clips"]
+    lst = read_jsonl(a.echo_list)
+    base = os.path.dirname(os.path.abspath(a.echo_streams))
+    es = {}
+    with open(a.echo_streams) as f:
+        for r in csv.DictReader(f):
+            for c in ("npz", "face", "hand1", "hand2", "body"):
+                if r.get(c):
+                    r[c] = r[c] if os.path.isabs(r[c]) else os.path.join(base, r[c])
+            es[r["id"]] = r
+    shared = [i for i in ours if i in es]
+    print(f"our fingerprints {len(ours)}, in ECHO's streams.csv: {len(shared)}, in ECHO's list: "
+          f"{sum(i in lst for i in ours)}", flush=True)
+    print("id examples | ours:", list(ours)[:3], "| ECHO:", list(es)[:3], flush=True)
+    videos = {i[:11] for i in shared}
+    todo = sorted(i for i in es if i[:11] in videos)     # the shared clips and their neighbours
+    clips, t0, st = {}, time.time(), [0.0]
+    for n, i in enumerate(todo, 1):
+        r = {"text": lst[i]["text"] if i in lst else None}
+        try:
+            r["fp"] = fingerprint(load_echo(es[i]))
+        except Exception as e:  # noqa: BLE001
+            r["error"] = repr(e)
+        clips[i] = r
+        progress(n, len(todo), t0, st, "ECHO")
+    json.dump({"side": "echo", "list": a.echo_list, "streams": a.echo_streams, "clips": clips},
+              open(a.out, "w"), ensure_ascii=False)
+    print(f"{len(clips)} ECHO clips fingerprinted ({len(shared)} shared + neighbours) -> {a.out} (copy it back)")
 
 
-def compare(a, b):
-    res = {}
-    for k in KEYS:
-        if k not in a or k not in b:
-            res[k] = "missing"
-        elif a[k].shape != b[k].shape:
-            res[k] = f"shape {a[k].shape} vs {b[k].shape}"
-        else:
-            res[k] = float(np.abs(a[k] - b[k]).max())
-    return res
-
-
-def same(c, tol):
-    return all(isinstance(v, float) and v <= tol for v in c.values())
+def cmd_compare(a):
+    ours = json.load(open(a.ours_fp))["clips"]
+    echo = json.load(open(a.echo_fp))["clips"]
+    by_video = {}
+    for i in echo:
+        by_video.setdefault(i[:11], []).append(i)
+    res = []
+    for i, o in ours.items():
+        if i not in echo or "fp" not in o or "fp" not in echo[i]:
+            continue
+        e = echo[i]
+        r = {"id": i, "caption_same": e["text"] is not None and norm(o["text"]) == norm(e["text"]),
+             "frames_ours": o["fp"]["face"]["shape"][0] if o["fp"].get("face") else None,
+             "frames_echo": e["fp"]["face"]["shape"][0], "values_same": fp_same(o["fp"], e["fp"], a.tol),
+             "ours_text": o["text"], "echo_text": e["text"]}
+        if not r["values_same"]:
+            r["ours_equals_echo_clip"] = next((j for j in by_video.get(i[:11], [])
+                                               if j != i and "fp" in echo[j] and fp_same(o["fp"], echo[j]["fp"], a.tol)),
+                                              None)
+        res.append(r)
+    summary = {"our_clips": len(ours), "compared": len(res),
+               "caption_same": sum(r["caption_same"] for r in res),
+               "frames_same": sum(r["frames_ours"] == r["frames_echo"] for r in res),
+               "values_same": sum(r["values_same"] for r in res),
+               "ours_equals_another_echo_clip": sum(bool(r.get("ours_equals_echo_clip")) for r in res)}
+    print(json.dumps(summary, indent=1))
+    for r in [r for r in res if not (r["caption_same"] and r["values_same"])][:8]:
+        show = {k: r[k] for k in r if k not in ("ours_text", "echo_text")}
+        if not r["caption_same"]:
+            show.update(ours_text=r["ours_text"], echo_text=r["echo_text"])
+        print(json.dumps(show, ensure_ascii=False))
+    if a.out:
+        json.dump({"summary": summary, "clips": res}, open(a.out, "w"), indent=1, ensure_ascii=False)
 
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--ours", required=True, help="our manifest (.jsonl: id, text)")
-    p.add_argument("--feat-root", required=True, help="our stream files: <feat-root>/<id>.npz")
-    p.add_argument("--echo-list", required=True, help="ECHO's list (.jsonl: id, text, ...)")
-    p.add_argument("--echo-streams", required=True, help="ECHO's streams.csv")
-    p.add_argument("--num-clips", type=int, default=300)
-    p.add_argument("--tol", type=float, default=1e-4)
-    p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--out", required=True)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    o = sub.add_parser("ours")
+    o.add_argument("--manifest", required=True)
+    o.add_argument("--feat-root", required=True)
+    o.add_argument("--num-clips", type=int, default=300)
+    o.add_argument("--seed", type=int, default=0)
+    o.add_argument("--out", required=True)
+    e = sub.add_parser("echo")
+    e.add_argument("--ours-fp", required=True)
+    e.add_argument("--echo-list", required=True)
+    e.add_argument("--echo-streams", required=True)
+    e.add_argument("--out", required=True)
+    c = sub.add_parser("compare")
+    c.add_argument("--ours-fp", required=True)
+    c.add_argument("--echo-fp", required=True)
+    c.add_argument("--tol", type=float, default=1e-4)
+    c.add_argument("--out", default=None)
     a = p.parse_args(argv)
-
-    ours = {}
-    for l in open(a.ours):
-        if l.strip():
-            r = json.loads(l)
-            ours.setdefault(r["id"], r)
-    echo = {}
-    for l in open(a.echo_list):
-        if l.strip():
-            r = json.loads(l)
-            echo.setdefault(r["id"], r)
-    es = read_echo_streams(a.echo_streams)
-    both = sorted(set(ours) & set(echo) & set(es))
-    print(f"ours {len(ours)} clips, ECHO list {len(echo)}, ECHO streams {len(es)}; in all three: {len(both)}", flush=True)
-    print("id examples | ours:", list(ours)[:3], "| ECHO:", list(echo)[:3], flush=True)
-    if not both:
-        raise SystemExit("no shared ids: the two id styles differ (see the examples above); send me this output")
-    random.Random(a.seed).shuffle(both)
-    both = both[:a.num_clips]
-    by_video = {}
-    for i in es:
-        by_video.setdefault(i[:11], []).append(i)
-
-    rows, t0, last = [], time.time(), 0.0
-    for n, i in enumerate(both, 1):
-        r = {"id": i, "caption_same": norm(ours[i]["text"]) == norm(echo[i]["text"]),
-             "ours_text": ours[i]["text"], "echo_text": echo[i]["text"]}
-        try:
-            mine, keys = load_ours(a.feat_root, i)
-            theirs = load_echo(es[i])
-        except Exception as e:  # noqa: BLE001 (report and go on)
-            r["error"] = repr(e)
-            rows.append(r)
-            continue
-        r["our_keys"] = keys
-        r["frames_ours"] = int(next(iter(mine.values())).shape[0]) if mine else None
-        r["frames_echo"] = int(theirs["face"].shape[0])
-        r["diff"] = compare(mine, theirs)
-        r["values_same"] = same(r["diff"], a.tol)
-        if not r["values_same"]:                       # our file = ECHO's file of another clip of this video?
-            for j in by_video.get(i[:11], []):
-                if j != i:
-                    try:
-                        if same(compare(mine, load_echo(es[j])), a.tol):
-                            r["ours_equals_echo_clip"] = j
-                            break
-                    except Exception:  # noqa: BLE001
-                        pass
-        rows.append(r)
-        if time.time() - last > 15 or n == len(both):
-            last = time.time()
-            print(f"  {n}/{len(both)} clips ({(last - t0) / n:.2f} s/clip)", flush=True)
-
-    ok = [r for r in rows if "error" not in r]
-    summary = {
-        "compared": len(rows), "errors": len(rows) - len(ok),
-        "caption_same": sum(r["caption_same"] for r in rows),
-        "frames_same": sum(r["frames_ours"] == r["frames_echo"] for r in ok),
-        "values_same": sum(r["values_same"] for r in ok),
-        "ours_equals_another_echo_clip": sum("ours_equals_echo_clip" in r for r in ok),
-        "max_diff_per_key": {k: max((r["diff"][k] for r in ok if isinstance(r["diff"][k], float)), default=None)
-                             for k in KEYS},
-    }
-    os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
-    json.dump({"summary": summary, "clips": rows}, open(a.out, "w"), indent=1, ensure_ascii=False)
-    print(json.dumps(summary, indent=1))
-    bad = [r for r in ok if not (r["caption_same"] and r["values_same"])][:5]
-    for r in bad:
-        print(json.dumps({k: r[k] for k in ("id", "caption_same", "frames_ours", "frames_echo", "diff")}
-                         | ({"ours_equals_echo_clip": r["ours_equals_echo_clip"]} if "ours_equals_echo_clip" in r else {})
-                         | ({"ours_text": r["ours_text"], "echo_text": r["echo_text"]} if not r["caption_same"] else {})))
-    print(f"report: {a.out}")
+    {"ours": cmd_ours, "echo": cmd_echo, "compare": cmd_compare}[a.cmd](a)
 
 
 if __name__ == "__main__":
