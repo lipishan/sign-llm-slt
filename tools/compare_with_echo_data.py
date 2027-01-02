@@ -13,6 +13,7 @@ single file can be copied to the ECHO system as it is.
      python3 compare_with_echo_data.py echo --ours-fp fp_ours_ytasl.json \\
          --echo-list data-bin/ytasl/lists_clean/ytasl_valid.jsonl --echo-streams data-bin/ytasl/ytasl/streams.csv \\
          --out fp_echo_ytasl.json
+     (no streams.csv: --echo-feat-root <folder of ECHO's <id>.npz files> instead of --echo-streams)
   3. here, with fp_echo_ytasl.json copied back:
      python tools/compare_with_echo_data.py compare --ours-fp feature_checks/fp_ours_ytasl.json \\
          --echo-fp feature_checks/fp_echo_ytasl.json
@@ -114,14 +115,20 @@ def load_echo(row):
 def cmd_echo(a):
     ours = json.load(open(a.ours_fp))["clips"]
     lst = read_jsonl(a.echo_list)
-    base = os.path.dirname(os.path.abspath(a.echo_streams))
     es = {}
-    with open(a.echo_streams) as f:
-        for r in csv.DictReader(f):
-            for c in ("npz", "face", "hand1", "hand2", "body"):
-                if r.get(c):
-                    r[c] = r[c] if os.path.isabs(r[c]) else os.path.join(base, r[c])
-            es[r["id"]] = r
+    if a.echo_streams:
+        base = os.path.dirname(os.path.abspath(a.echo_streams))
+        with open(a.echo_streams) as f:
+            for r in csv.DictReader(f):
+                for c in ("npz", "face", "hand1", "hand2", "body"):
+                    if r.get(c):
+                        r[c] = r[c] if os.path.isabs(r[c]) else os.path.join(base, r[c])
+                es[r["id"]] = r
+    else:                                                # a folder of <id>.npz (no streams.csv)
+        for i in lst:
+            path = os.path.join(a.echo_feat_root, i + ".npz")
+            if os.path.exists(path):
+                es[i] = {"npz": path}
     shared = [i for i in ours if i in es]
     print(f"our fingerprints {len(ours)}, in ECHO's streams.csv: {len(shared)}, in ECHO's list: "
           f"{sum(i in lst for i in ours)}", flush=True)
@@ -130,7 +137,8 @@ def cmd_echo(a):
     todo = sorted(i for i in es if i[:11] in videos)     # the shared clips and their neighbours
     clips, t0, st = {}, time.time(), [0.0]
     for n, i in enumerate(todo, 1):
-        r = {"text": lst[i]["text"] if i in lst else None}
+        r = {"text": lst[i]["text"] if i in lst else None,
+             "start": lst.get(i, {}).get("start"), "end": lst.get(i, {}).get("end")}
         try:
             r["fp"] = fingerprint(load_echo(es[i]))
         except Exception as e:  # noqa: BLE001
@@ -157,6 +165,10 @@ def cmd_compare(a):
              "frames_ours": o["fp"]["face"]["shape"][0] if o["fp"].get("face") else None,
              "frames_echo": e["fp"]["face"]["shape"][0], "values_same": fp_same(o["fp"], e["fp"], a.tol),
              "ours_text": o["text"], "echo_text": e["text"]}
+        try:                                             # frames per second of the clip's time span in ECHO's list
+            r["frames_per_s"] = round(r["frames_ours"] / (float(e["end"]) - float(e["start"])), 2)
+        except (TypeError, ValueError, ZeroDivisionError, KeyError):
+            pass
         if not r["values_same"]:
             r["ours_equals_echo_clip"] = next((j for j in by_video.get(i[:11], [])
                                                if j != i and "fp" in echo[j] and fp_same(o["fp"], echo[j]["fp"], a.tol)),
@@ -167,6 +179,10 @@ def cmd_compare(a):
                "frames_same": sum(r["frames_ours"] == r["frames_echo"] for r in res),
                "values_same": sum(r["values_same"] for r in res),
                "ours_equals_another_echo_clip": sum(bool(r.get("ours_equals_echo_clip")) for r in res)}
+    fps = [r["frames_per_s"] for r in res if "frames_per_s" in r]
+    if fps:                                              # same for every clip if files and time spans agree
+        summary["our_frames_per_second_of_echo_span"] = {"clips": len(fps), "min": min(fps),
+                                                         "median": float(np.median(fps)), "max": max(fps)}
     print(json.dumps(summary, indent=1))
     for r in [r for r in res if not (r["caption_same"] and r["values_same"])][:8]:
         show = {k: r[k] for k in r if k not in ("ours_text", "echo_text")}
@@ -189,7 +205,9 @@ def main(argv=None):
     e = sub.add_parser("echo")
     e.add_argument("--ours-fp", required=True)
     e.add_argument("--echo-list", required=True)
-    e.add_argument("--echo-streams", required=True)
+    g = e.add_mutually_exclusive_group(required=True)
+    g.add_argument("--echo-streams", help="ECHO's streams.csv")
+    g.add_argument("--echo-feat-root", help="or: the folder of ECHO's <id>.npz stream files")
     e.add_argument("--out", required=True)
     c = sub.add_parser("compare")
     c.add_argument("--ours-fp", required=True)
