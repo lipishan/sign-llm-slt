@@ -851,3 +851,41 @@ def test_stream_ablation_tool(tmp_path, monkeypatch, capsys):
     for i in range(len(ds)):
         assert rs[i]["streams"]["mouth"].shape == ds[i]["streams"]["mouth"].shape
         assert torch.equal(rs[i]["streams"]["left"], ds[i]["streams"]["left"])
+
+
+def test_echo_reproduction_options(tmp_path, monkeypatch):
+    import math as _m
+    import torch.nn as nn
+    from llm_slt.encoders import Projector
+    from llm_slt.train import main
+    p = Projector(32, 16, "echo", dropout=0.1)
+    assert [type(m) for m in p.net] == [nn.LayerNorm, nn.Linear, nn.GELU, nn.Dropout, nn.Linear]
+    assert p.net[3].p == 0.1 and p.norm is None
+    args = _setup(tmp_path, monkeypatch)
+    seen = {}
+    real_adamw = torch.optim.AdamW
+
+    def spy(groups, **kw):
+        seen["groups"] = groups
+        return real_adamw(groups, **kw)
+    monkeypatch.setattr(torch.optim, "AdamW", spy)
+    main(args + ["--max-tokens", "400", "--epochs", "2", "--warmup-steps", "2", "--lr", "1.0", "--lora-lr", "1.0",
+                 "--projector", "echo", "--lora-targets", "q_proj", "v_proj", "--weight-decay", "0.1",
+                 "--no-decay-1d", "--total-steps", "40", "--max-sentences", "2",
+                 "--progress-seconds", "0", "--log-every", "1"])
+    run = tmp_path / "run"
+    cfg = json.loads((run / "config.json").read_text())
+    assert cfg["projector"] == "echo" and cfg["lora_targets"] == ["q_proj", "v_proj"]
+    sd = torch.load(run / "checkpoint_last.pt")
+    lora = {k.split(".lora_")[0].rsplit(".", 1)[-1] for k in sd if ".lora_" in k}
+    assert lora == {"q_proj", "v_proj"}
+    # weight decay only on weight matrices (not biases, norm weights)
+    for g in seen["groups"]:
+        assert all(p.ndim >= 2 for p in g["params"]) if g.get("weight_decay", 0.1) else all(p.ndim < 2 for p in g["params"])
+    assert any(g.get("weight_decay") == 0.0 for g in seen["groups"])
+    # batches: at most 2 clips (6 clips -> at least 3 batches per epoch); cosine ends at step 40, not at --epochs
+    recs = [json.loads(l) for l in (run / "train_log.jsonl").read_text().splitlines() if '"lr"' in l]
+    assert len(recs) >= 6
+    for k, r in enumerate(recs, start=1):
+        expect = (k + 1) / 2 if k < 2 else 0.5 * (1 + _m.cos(_m.pi * (k - 2) / 38))
+        assert abs(r["lr"] - expect) < 1e-9, (k, r["lr"], expect)

@@ -92,18 +92,23 @@ class StreamEncoder(nn.Module):
 class Projector(nn.Module):
     """Encoder width -> LLM hidden size. "mlp": two-layer MLP (as in LLaVA-1.5), the main model;
     "linear": one linear layer (as SHuBERT into ByT5), for the SHuBERT-feature baseline.
+    "echo": ECHO's adapter (dyadic-slt-v2 model/encoder.py Adapter): LayerNorm -> Linear -> GELU -> Dropout -> Linear.
     out_norm: RMSNorm on the output with a learned scale that starts at `target_norm` / sqrt(d_llm),
     so the video tokens start at the size of the LLM's word embeddings (L2 norm ~ target_norm)
     and cannot grow without bound (without it they grew to 200-950x the word-embedding size)."""
 
-    def __init__(self, d_in: int, d_llm: int, kind: str = "mlp", out_norm: bool = False, target_norm: float = 1.0):
+    def __init__(self, d_in: int, d_llm: int, kind: str = "mlp", out_norm: bool = False, target_norm: float = 1.0,
+                 dropout: float = 0.1):
         super().__init__()
         if kind == "mlp":
             self.net = nn.Sequential(nn.Linear(d_in, d_llm), nn.GELU(), nn.Linear(d_llm, d_llm))
         elif kind == "linear":
             self.net = nn.Linear(d_in, d_llm)
+        elif kind == "echo":
+            self.net = nn.Sequential(nn.LayerNorm(d_in), nn.Linear(d_in, d_llm), nn.GELU(), nn.Dropout(dropout),
+                                     nn.Linear(d_llm, d_llm))
         else:
-            raise ValueError(f"projector must be 'mlp' or 'linear', not {kind!r}")
+            raise ValueError(f"projector must be 'mlp', 'linear' or 'echo', not {kind!r}")
         self.norm = None
         if out_norm:
             self.norm = nn.RMSNorm(d_llm, eps=1e-6)

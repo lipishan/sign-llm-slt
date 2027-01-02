@@ -119,7 +119,8 @@ class SignLLM(nn.Module):
             self.encoders = nn.ModuleDict({s.name: PassThrough() for s in self.specs})
         enc_out = (lambda s: cfg.enc_dim) if cfg.enc_layers > 0 else (lambda s: s.dim)
         target = self.llm.get_input_embeddings().weight.detach().float().norm(dim=-1).mean().item()
-        self.projectors = nn.ModuleDict({s.name: Projector(enc_out(s), H, cfg.projector, cfg.projector_norm, target)
+        self.projectors = nn.ModuleDict({s.name: Projector(enc_out(s), H, cfg.projector, cfg.projector_norm, target,
+                                                             dropout=cfg.dropout)
                                          for s in self.specs})
         self.stream_type = nn.Embedding(len(self.specs), H)
         nn.init.normal_(self.stream_type.weight, std=0.02)

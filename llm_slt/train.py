@@ -50,8 +50,9 @@ def parse_args(argv=None):
     m.add_argument("--stream-attn", choices=["bidirectional", "causal"], default="bidirectional")
     m.add_argument("--enc-dim", type=int, default=1024)
     m.add_argument("--enc-layers", type=int, default=6, help="0 = no temporal encoder (input -> projector)")
-    m.add_argument("--projector", choices=["mlp", "linear"], default="mlp",
-                   help="mlp: two-layer MLP (main model); linear: one linear layer, as SHuBERT (SHuBERT baseline)")
+    m.add_argument("--projector", choices=["mlp", "linear", "echo"], default="mlp",
+                   help="mlp: two-layer MLP (main model); linear: one linear layer, as SHuBERT (SHuBERT baseline); "
+                        "echo: ECHO's adapter, LayerNorm -> Linear -> GELU -> Dropout(--dropout) -> Linear")
     m.add_argument("--projector-norm", action="store_true",
                    help="RMSNorm on the projector output, scale starting at the LLM's mean word-embedding norm")
     m.add_argument("--shubert-checkpoint", default="",
@@ -73,6 +74,9 @@ def parse_args(argv=None):
                         "embeddings (as LLaVA's first stage). Continue with LoRA via --init-from this run's checkpoint")
     m.add_argument("--lora-r", type=int, default=16)
     m.add_argument("--lora-alpha", type=int, default=32)
+    m.add_argument("--lora-targets", nargs="+", default=None,
+                   help="LLM modules with LoRA (default: attention and feed-forward, q k v o gate up down); "
+                        "ECHO: q_proj k_proj v_proj o_proj")
     m.add_argument("--prompt", default=SignLLMConfig.prompt)
     m.add_argument("--torch-dtype", choices=["bfloat16", "float32"], default="bfloat16",
                    help="LLM weight dtype (bfloat16 on GPU; float32 for CPU smoke tests)")
@@ -86,6 +90,12 @@ def parse_args(argv=None):
     o.add_argument("--lr", type=float, default=3e-4, help="encoders, projectors, stream-type embeddings")
     o.add_argument("--lora-lr", type=float, default=2e-4)
     o.add_argument("--weight-decay", type=float, default=0.01)
+    o.add_argument("--no-decay-1d", action="store_true",
+                   help="no weight decay on 1-D parameters (biases, norm weights) and the layer-mix weights, "
+                        "as Hugging Face's trainer and ECHO; default: weight decay on every parameter")
+    o.add_argument("--total-steps", type=int, default=0,
+                   help="cosine: decay to 0 at this step (SHuBERT paper / ECHO: 250000); 0 = at the end of --epochs. "
+                        "Training still stops at --epochs or by --patience")
     o.add_argument("--warmup-steps", type=int, default=1000)
     o.add_argument("--lr-scheduler", choices=["cosine", "inverse_sqrt"], default="cosine",
                    help="cosine: linear warmup, then cosine decay to 0 over --epochs; inverse_sqrt: fairseq's "
@@ -158,6 +168,7 @@ def main(argv=None):
                         enc_dim=args.enc_dim, enc_layers=args.enc_layers, enc_heads=args.enc_heads,
                         enc_ffn=args.enc_ffn, dropout=args.dropout, prompt=args.prompt,
                         lora_r=args.lora_r, lora_alpha=args.lora_alpha, full_finetune=args.full_finetune,
+                        **({"lora_targets": list(args.lora_targets)} if args.lora_targets else {}),
                         use_lora=not args.align_stage,
                         torch_dtype=args.torch_dtype)
     if args.resume:
@@ -198,8 +209,16 @@ def main(argv=None):
              if p.requires_grad and not n.startswith("llm.") and not n.startswith("shubert.")]
     groups = ([{"params": other, "lr": args.lr}] + ([{"params": llm_params, "lr": args.lora_lr}] if llm_params else [])
               + ([{"params": shub_params, "lr": args.shubert_lr}] if shub_params else []))
+    if args.no_decay_1d:                              # split each group: decay on weight matrices only
+        nd = {id(p) for n, p in model.named_parameters() if p.requires_grad and (p.ndim < 2 or "layer_weights" in n)}
+        split = []
+        for g in groups:
+            dec = [p for p in g["params"] if id(p) not in nd]
+            no = [p for p in g["params"] if id(p) in nd]
+            split += ([{**g, "params": dec}] if dec else []) + ([{**g, "params": no, "weight_decay": 0.0}] if no else [])
+        groups = split
     opt = torch.optim.AdamW(groups, weight_decay=args.weight_decay)
-    total = math.ceil(len(sampler) / args.grad_accum) * args.epochs
+    total = args.total_steps or math.ceil(len(sampler) / args.grad_accum) * args.epochs
 
     def lr_lambda(step):
         n = step + 1                                   # updates done after this step (fairseq num_updates)
@@ -386,7 +405,8 @@ RESUME_MAY_DIFFER = {"resume", "num_workers", "progress_seconds", "log_every", "
                      "timing_run", "save_every_steps", "eval_max_samples", "eval_bleu_every",
                      "eval_bleu_epochs", "best_metric", "eval_max_new_tokens", "patience"}
 # settings added after some runs started: a run saved without them used these values
-ADDED_LATER = {"lr_scheduler": "cosine", "patience": 0, "shubert_trainable": False, "shubert_lr": 5e-5}   # validation size: no effect on training
+ADDED_LATER = {"lr_scheduler": "cosine", "patience": 0, "shubert_trainable": False, "shubert_lr": 5e-5,
+               "lora_targets": None, "no_decay_1d": False, "total_steps": 0}   # validation size: no effect on training
 
 
 def check_resume_args(args):

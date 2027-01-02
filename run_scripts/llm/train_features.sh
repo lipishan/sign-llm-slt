@@ -23,6 +23,9 @@
 # Diagnostics: INPUT_TYPE=shubert FEAT_ROOT=<SHuBERT output folder> ENC_LAYERS=0 PROJECTOR=linear (SHuBERT-feature baseline);
 #          DATA=<subset folder from tools/make_subset_manifest.py> (overfitting check);
 #          LR / LORA_LR (defaults 3e-4 / 2e-4: new parts / LoRA), WARMUP (default 1000), EVAL_BLEU_EVERY (BLEU at every Nth validation; default 1)
+# ECHO reproduction settings (all off by default): PROJECTOR=echo; LORA_TARGETS="q_proj k_proj v_proj o_proj";
+#          WEIGHT_DECAY=0.1 NO_DECAY_1D=1; TOTAL_STEPS=250000 (cosine length); MAX_SENTENCES=16 (clips per batch);
+#          TRAIN_MANIFEST / VALID_MANIFEST: list files with other names than DATA/train.jsonl, DATA/valid.jsonl
 set -x -e -u -o pipefail
 
 STAGE=${STAGE:?set STAGE=1 (YouTube-ASL) or 2 (OpenASL)}
@@ -51,14 +54,15 @@ fi
 
 mkdir -p ${SAVE_DIR}
 CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0} python -m llm_slt.train \
-    --train-manifest ${DATA}/train.jsonl \
-    --valid-manifest ${DATA}/valid.jsonl \
+    --train-manifest ${TRAIN_MANIFEST:-${DATA}/train.jsonl} \
+    --valid-manifest ${VALID_MANIFEST:-${DATA}/valid.jsonl} \
     --input-type ${INPUT_TYPE:-features} --feat-root ${FEAT_ROOT} --body-source body_posture \
     --llm ${LLM} --fusion ${FUSION} --stream-attn ${STREAM_ATTN} \
     --enc-dim 1024 --enc-layers ${ENC_LAYERS:-6} --enc-heads 8 --enc-ffn 2048 --dropout 0.1 --projector ${PROJECTOR:-mlp} \
-    --max-tokens ${MAX_TOKENS} --grad-accum ${GRAD_ACCUM:-1} \
+    --max-tokens ${MAX_TOKENS} --grad-accum ${GRAD_ACCUM:-1} ${MAX_SENTENCES:+--max-sentences ${MAX_SENTENCES}} \
     --epochs ${EPOCHS:-10} --warmup-steps ${WARMUP:-1000} --lr-scheduler ${LR_SCHED:-cosine} --patience ${PATIENCE:-0} --eval-every ${EVAL_EVERY:-0} \
-    --lr ${LR:-3e-4} --lora-lr ${LORA_LR:-2e-4} --lora-r 16 --lora-alpha 32 \
+    --lr ${LR:-3e-4} --lora-lr ${LORA_LR:-2e-4} --lora-r 16 --lora-alpha 32 ${LORA_TARGETS:+--lora-targets ${LORA_TARGETS}} \
+    --weight-decay ${WEIGHT_DECAY:-0.01} ${NO_DECAY_1D:+--no-decay-1d} ${TOTAL_STEPS:+--total-steps ${TOTAL_STEPS}} \
     --label-smoothing ${LABEL_SMOOTHING:-0.1} \
     --eval-beam 1 --eval-max-samples 0 --eval-bleu-every ${EVAL_BLEU_EVERY:-1} \
     --eval-bleu-epochs ${EVAL_BLEU_EPOCHS:-} --best-metric ${BEST_METRIC:-bleu} \
