@@ -27,6 +27,7 @@
 #          WEIGHT_DECAY=0.1 NO_DECAY_1D=1; TOTAL_STEPS=250000 (cosine length); MAX_SENTENCES=16 (clips per batch);
 #          TRAIN_MANIFEST / VALID_MANIFEST: list files with other names than DATA/train.jsonl, DATA/valid.jsonl
 set -x -e -u -o pipefail
+export TOKENIZERS_PARALLELISM=${TOKENIZERS_PARALLELISM:-false}   # the tokenizer runs before the loader workers fork: silences its warning
 
 STAGE=${STAGE:?set STAGE=1 (YouTube-ASL) or 2 (OpenASL)}
 SAVE_DIR=${SAVE_DIR:?set SAVE_DIR}
