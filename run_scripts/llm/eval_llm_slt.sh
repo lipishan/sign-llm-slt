@@ -1,25 +1,22 @@
 #!/bin/bash
-# Evaluate a trained model on the test set, then once per zero-ablated stream.
+# Evaluate a trained model on the OpenASL test set (tokenized-text references, sacreBLEU 13a),
+# with Hugging Face generate() and the LLM's own generation settings, then once per ablated stream.
 #
-#   CKPT=checkpoints/llm/qwen3_A bash run_scripts/llm/eval_llm_slt.sh
+#   CKPT=checkpoints/llm/qwen3_A_s2 bash run_scripts/llm/eval_llm_slt.sh
 set -x -e -u -o pipefail
 
 CKPT=${CKPT:?set CKPT}
-# Default: OpenASL (face landmarks are inside the .npz as face_pose).
-# YouTube-ASL (pretraining data): DATA=data/llm/ytasl
-#   FEAT_ROOT=/mnt/pub/sign_language_datasets/features/YouTube-ASL/osx/video-clips-stacked
-#   FACE_ROOT=/mnt/pub/sign_language_datasets/features/YouTube-ASL/rtmpose_lmk
-DATA=${DATA:-data/llm/openasl}
-FEAT_ROOT=${FEAT_ROOT:-/mnt/pub/sign_language_datasets/features/OpenASL/smplx_body_wRTMPose_face}
-FACE_ROOT=${FACE_ROOT:-}
-FACE_ARGS=${FACE_ROOT:+--face-root ${FACE_ROOT}}
+DATA=${DATA:-data/llm/openasl_final}
+FEAT_ROOT=${FEAT_ROOT:-/mnt/pub2/features/SL/openasl}
 BEAM=${BEAM:-5}
-ABLATION=${ABLATION:-zero}               # zero | resample
+MAX_TOKENS=${MAX_TOKENS:-16384}           # token budget per batch, divided by the beam size
+ABLATION=${ABLATION:-zero}                # zero | resample
 
-python -m llm_slt.evaluate --ckpt-dir ${CKPT} --manifest ${DATA}/test.jsonl --feat-root ${FEAT_ROOT} ${FACE_ARGS} \
-    --beam ${BEAM} --out ${CKPT}/eval/test_beam${BEAM}
+python -m llm_slt.evaluate --ckpt-dir ${CKPT} --manifest ${DATA}/test.jsonl --feat-root ${FEAT_ROOT} \
+    --beam ${BEAM} --max-tokens ${MAX_TOKENS} --out ${CKPT}/eval/test_beam${BEAM}
 
 for S in body left right upper_face mouth; do
-  python -m llm_slt.evaluate --ckpt-dir ${CKPT} --manifest ${DATA}/test.jsonl --feat-root ${FEAT_ROOT} ${FACE_ARGS} \
-      --beam ${BEAM} --ablate-stream ${S} --ablation ${ABLATION} --out ${CKPT}/eval/test_beam${BEAM}_${ABLATION}_${S}
+  python -m llm_slt.evaluate --ckpt-dir ${CKPT} --manifest ${DATA}/test.jsonl --feat-root ${FEAT_ROOT} \
+      --beam ${BEAM} --max-tokens ${MAX_TOKENS} --ablate-stream ${S} --ablation ${ABLATION} \
+      --out ${CKPT}/eval/test_beam${BEAM}_${ABLATION}_${S}
 done

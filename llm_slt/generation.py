@@ -39,7 +39,14 @@ def greedy(model, batch: dict, max_new_tokens: int) -> List[List[int]]:
     return out
 
 
-def beam_search(model, batch: dict, K: int, max_new_tokens: int, length_penalty: float = 1.0) -> List[List[int]]:
+def beam_search(model, batch: dict, K: int, max_new_tokens: int, length_penalty: float = 1.0,
+                early_stopping=False) -> List[List[int]]:
+    """Beam search with Hugging Face's rules (checked against generate() in the tests):
+    * a hypothesis ends only if its end token is among the top K of the 2K candidates;
+    * its score is the summed log-probability / (generated length incl. the end token) ** length_penalty;
+    * at the length limit, the top-K candidates are scored the same way and compete with ended ones;
+    * early_stopping=True: stop when K hypotheses ended; False (default): stop when the best running
+      beam can no longer beat the worst of the K best ended ones."""
     B = batch["lengths"].shape[0]
     eb = _expand(batch, K)
     logits, cache, kv, pos = model.prefix_forward(eb["streams"], eb["lengths"], eb["pad_mask"])
@@ -53,6 +60,7 @@ def beam_search(model, batch: dict, K: int, max_new_tokens: int, length_penalty:
     done = [False] * B
 
     for step in range(max_new_tokens):
+        last = step == max_new_tokens - 1
         logp = torch.log_softmax(logits, dim=-1)
         cand = (beam_scores[:, None] + logp).view(B, K * V)
         top_s, top_i = cand.topk(2 * K, dim=1)
@@ -66,24 +74,30 @@ def beam_search(model, batch: dict, K: int, max_new_tokens: int, length_penalty:
                     new_seqs[b * K + j] = seqs[b * K + j]
                 continue
             j = 0
-            for s, i in zip(top_s[b].tolist(), top_i[b].tolist()):
+            for rank, (sc, i) in enumerate(zip(top_s[b].tolist(), top_i[b].tolist())):
                 beam, tok = divmod(i, V)
                 src = b * K + beam
-                if s == float("-inf"):
+                if sc == float("-inf"):
                     break
-                if tok == model.eos_id:
-                    finished[b].append((s / ((step + 1) ** length_penalty), seqs[src]))
+                if tok == model.eos_id or last:
+                    if rank < K:
+                        finished[b].append((sc / ((step + 1) ** length_penalty),
+                                            seqs[src] + ([] if tok == model.eos_id else [tok])))
                     continue
-                new_scores[b, j], new_tokens[b, j], new_src[b, j] = s, tok, src
-                new_seqs[b * K + j] = seqs[src] + [tok]
-                j += 1
-                if j == K:
-                    break
+                if j < K:
+                    new_scores[b, j], new_tokens[b, j], new_src[b, j] = sc, tok, src
+                    new_seqs[b * K + j] = seqs[src] + [tok]
+                    j += 1
             for jj in range(j, K):
                 new_seqs[b * K + jj] = []
             if len(finished[b]) >= K:
-                done[b] = True
-        if all(done):
+                if early_stopping is True:
+                    done[b] = True
+                else:
+                    worst = sorted((x[0] for x in finished[b]), reverse=True)[K - 1]
+                    best_running = new_scores[b, 0].item() / ((step + 1) ** length_penalty)
+                    done[b] = best_running <= worst
+        if all(done) or last:
             break
         cache.reorder_cache(new_src.view(-1))
         kv, pos = kv[new_src.view(-1)], pos[new_src.view(-1)]
@@ -91,10 +105,4 @@ def beam_search(model, batch: dict, K: int, max_new_tokens: int, length_penalty:
         seqs = new_seqs
         logits, cache, kv, pos = model.step(new_tokens.view(-1), cache, kv, pos)
 
-    results = []
-    for b in range(B):
-        if not finished[b]:  # nothing ended with EOS: take alive beams
-            L = max(1, max_new_tokens)
-            finished[b] = [(beam_scores[b * K + j].item() / (L ** length_penalty), seqs[b * K + j]) for j in range(K)]
-        results.append(max(finished[b], key=lambda x: x[0])[1])
-    return results
+    return [max(finished[b], key=lambda x: x[0])[1] if finished[b] else [] for b in range(B)]

@@ -28,8 +28,8 @@ CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0} python -m llm_slt.train \
     --llm ${LLM} \
     --fusion ${FUSION} \
     --split-face --face-norm similarity \
-    --frame-stride 2 --max-frames 256 \
-    --batch-size ${BATCH:-16} --grad-accum ${GRAD_ACCUM:-2} \
+    --frame-stride ${FRAME_STRIDE:-1} \
+    --max-tokens ${MAX_TOKENS:?set MAX_TOKENS} --grad-accum ${GRAD_ACCUM:-1} \
     --epochs 10 --warmup-steps 1000 \
     --lr 3e-4 --lora-lr 2e-4 --lora-r 16 --lora-alpha 32 \
     --label-smoothing 0.1 \
