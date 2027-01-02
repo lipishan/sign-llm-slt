@@ -61,10 +61,12 @@ def npz_frames(path: str) -> int:
     """Frame count of a feature file, read from the header of its frame_index array (no data loaded)."""
     import zipfile
     import numpy as np
-    with zipfile.ZipFile(path) as z, z.open("frame_index.npy") as f:
-        version = np.lib.format.read_magic(f)
-        read = np.lib.format.read_array_header_1_0 if version == (1, 0) else np.lib.format.read_array_header_2_0
-        shape, _, _ = read(f)
+    with zipfile.ZipFile(path) as z:
+        key = "frame_index.npy" if "frame_index.npy" in z.namelist() else "face.npy"   # files without frame_index
+        with z.open(key) as f:
+            version = np.lib.format.read_magic(f)
+            read = np.lib.format.read_array_header_1_0 if version == (1, 0) else np.lib.format.read_array_header_2_0
+            shape, _, _ = read(f)
     return int(shape[0])
 
 
